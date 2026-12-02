@@ -21,11 +21,18 @@
 LOCK_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOCK_PYVER="$(cat "$LOCK_REPO_ROOT/.python-version")"
 
-# The SSoT interpreter, same source `lockfile-python-parity` uses. This repo
-# deploys to one platform (the trading box) and its lock carries no
-# platform-conditional dependency, so no --python-platform is pinned here —
-# unlike crucible-dashboard, whose streamlit graph drops `watchdog` when
-# resolved on macOS. Add one here the moment a conditional dep appears.
+# The SSoT interpreter, same source `lockfile-python-parity` uses.
+#
+# --python-platform is pinned to the one platform this repo deploys to (the
+# trading box, x86_64 Linux), so the lock resolves the same on every host.
+# Unpinned, uv resolves for whatever machine runs it, and that is not only a
+# question of environment markers: a package that ships no sdist is usable
+# only where a wheel exists. arcticdb publishes x86_64 manylinux wheels and
+# no aarch64 Linux wheel, so on 2026-11-30 the weekly lockfile-upgrade-sweep,
+# then on an aarch64 CodeBuild runner, failed with "your requirements are
+# unsatisfiable" for a lock that resolves cleanly on x86_64
+# (alpha-engine-config-I15023). crucible-dashboard pins the same platform
+# for the same reason.
 # Resolve for the oldest PATCH the lock is allowed to run on, not bare
 # "3.11" (which uv reads as 3.11.0). soupsieve's CVE fixes (3.0.2+) declare
 # Requires-Python >=3.11.5, so a 3.11.0 floor made the fixed version
@@ -34,7 +41,8 @@ LOCK_PYVER="$(cat "$LOCK_REPO_ROOT/.python-version")"
 # trading box installs AL2023's python3.11 package. Raise this when a pin
 # needs a later patch; keep its minor equal to .python-version.
 LOCK_PY_FLOOR="${LOCK_PYVER}.5"
-LOCK_COMPILE_FLAGS=(--python-version "$LOCK_PY_FLOOR")
+LOCK_PLATFORM="x86_64-unknown-linux-gnu"
+LOCK_COMPILE_FLAGS=(--python-version "$LOCK_PY_FLOOR" --python-platform "$LOCK_PLATFORM")
 
 # The exact command a human should run to regenerate the lock by hand, for
 # the guard's failure message. Pure.
