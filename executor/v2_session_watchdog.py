@@ -32,6 +32,20 @@ whose inputs are still missing holds again and routes nothing. Held retries
 have their own cap, never spend a restart, and pass the same kill-switch,
 chain and neighbour gates.
 
+**A HELD day pages within one tick** (alpha-engine-config-I14646, the
+2026-11 incident review: a held session read as healthy, nous-ergon-ops-I2671).
+From the 09:30 start to the close, the first tick that sees a held run record
+for a session that is not running sends one push notice (:data:`HELD`), even
+before the restart window opens at 09:45 and while the retry spacing still
+runs. The timer fires every five minutes, so a held day is announced within
+about five minutes of the hold, and always inside fifteen. It says why the
+session held, that nothing is routed while it is held, and whether and when
+the watchdog retries it. It is sent once a day, never in place of a retry: a
+tick whose retry is already due retries, and that retry's notice is the
+announcement. Later held retries stay quiet. A retry that serves is announced
+once as running again (its run record is ``ok`` from its start, so this is
+said as soon as the record serves, not after the watch is judged).
+
 **Why a rerun of the same day is safe** (crucible-trader ``order_router`` and
 ``order_intent``). Every order is keyed one per name per trading day, and an
 immutable intent is created (create-if-absent) BEFORE it is submitted. A rerun
@@ -73,7 +87,7 @@ So at 16:05 a session it restarted today that is still running is stopped.
 
 Each restart sends one Telegram (Impact / Auto-fix / You). After a notice
 that the session is down and staying down (out of restarts, an operator stop,
-the kill switch, the chain), the first tick that sees it running again with a
+the kill switch, the chain, a held day), the first tick that sees it running again with a
 fresh watch says so once, so the channel's last word is never a stale "down". The process exits
 non-zero only when a message was not delivered, which pages through
 ``alpha-engine-trader-failed@``. It runs as ``ec2-user`` and starts or stops
@@ -107,6 +121,9 @@ NEW_YORK = ZoneInfo("America/New_York")
 #: The first minute a dead session is restarted: 15 minutes after the 09:30
 #: start, five after the 09:40 open notice.
 WINDOW_OPEN = dt.time(9, 45)
+#: The first minute a HELD session is announced: the session's own 09:30 start
+#: (alpha-engine-config-I14646). Nothing is restarted before :data:`WINDOW_OPEN`.
+PAGE_OPEN = dt.time(9, 30)
 #: The last restart is this long before the session's close (15:50 on a full
 #: day): later, a rerun could not get anything out before the 15:55 expiry.
 WINDOW_CLOSE_BEFORE = dt.timedelta(minutes=10)
@@ -126,6 +143,9 @@ HELD_RETRY_EVERY = dt.timedelta(minutes=20)
 MAX_HELD_RETRIES = 8
 #: The ``kind`` a held retry is recorded under in the day's state file.
 HELD_RETRY = "held_retry"
+#: The once-a-day report that a held session has been announced
+#: (alpha-engine-config-I14646). One of :data:`DOWN_REPORTS`.
+HELD = "held"
 #: crucible-trader ``daily_session``: the metric a session records whether or
 #: not it served, and the prefix of its reason when it held.
 SERVED_METRIC = "trader_session_served"
@@ -181,24 +201,29 @@ class Facts:
     held_retries: int = 0
 
 
-Action = Literal["none", "wait", "restart", "start", "retry_held", "give_up", "hold", "hard_stop", "recovered"]
+Action = Literal[
+    "none", "wait", "restart", "start", "retry_held", "give_up", "hold", "hard_stop", "recovered", "page_held"
+]
 
 #: The once-a-day reports that tell the channel the session is DOWN and staying
 #: down. After one of them, a session seen running again is announced once
 #: (:data:`RECOVERED`): Brian 2026-11-12, "we never updated the channel that it
 #: is now working again" -- the last word in #trades was "out of restarts" for
 #: a session a manual start had brought back an hour earlier.
-DOWN_REPORTS = ("give_up", "operator_stop", "kill_switch", "chain", "held_out")
+DOWN_REPORTS = ("give_up", "operator_stop", "kill_switch", "chain", "held_out", HELD)
 RECOVERED = "recovered"
 
 
 @dataclass(frozen=True)
 class Decision:
-    """What to do, why, and (for ``hold``) which once-a-day report it is."""
+    """What to do, why, and (for ``hold``) which once-a-day report it is.
+
+    ``auto_fix`` is what a ``page_held`` notice says the watchdog does next."""
 
     action: Action
     reason: str
     report: str = ""
+    auto_fix: str = ""
 
 
 def _when(value: object) -> dt.datetime | None:
@@ -245,10 +270,68 @@ def _started(session: Unit) -> dt.datetime | None:
     return session.stamp("InactiveExitTimestamp") or session.stamp("ExecMainStartTimestamp")
 
 
-def _problem(f: Facts, local: dt.datetime) -> tuple[Action, str] | Decision | None:
-    """``(restart|start, why)`` for a dead or stalled session; a Decision to stop there; None if healthy."""
+def _exited(f: Facts) -> dt.datetime:
+    """When the session's last run ended (its start, or now, when systemd has no exit)."""
+    return f.session.stamp("ExecMainExitTimestamp") or _started(f.session) or f.now
+
+
+def _held_why(f: Facts, held: str) -> str:
+    return f"the session held at {_hm(_exited(f))} ET and served nothing ({held[:160]})"
+
+
+def _held_plan(f: Facts, local: dt.datetime, last: dt.datetime) -> str:
+    """What the watchdog does next about a held session: the page's Auto-fix line."""
+    opens = dt.datetime.combine(local.date(), WINDOW_OPEN, tzinfo=NEW_YORK)
+    retry_at = max(_exited(f) + HELD_RETRY_EVERY, opens, f.now)
+    state, detail = f.kill_switch
+    if f.session.result != "success" or f.stop_requested is not False:
+        blocked = "the session did not end cleanly on its own, so a held retry does not apply"
+    elif f.held_retries >= MAX_HELD_RETRIES:
+        blocked = f"the {MAX_HELD_RETRIES} held retries for today are used"
+    elif state != "clear":
+        blocked = f"the kill switch is {state} ({detail})"
+    elif retry_at > last:
+        blocked = f"no retry is left today (the last restart is at {_hm(last)} ET)"
+    else:
+        every = int(HELD_RETRY_EVERY.total_seconds() // 60)
+        return (
+            f"the watchdog starts it again from {_hm(retry_at)} ET, every {every} minutes, up "
+            f"to {MAX_HELD_RETRIES - f.held_retries} more time(s) today; a retry whose inputs "
+            "are still missing holds again and routes nothing"
+        )
+    return f"none: {blocked}"
+
+
+def _held_page(f: Facts, local: dt.datetime, last: dt.datetime) -> Decision | None:
+    """The once-a-day ``page_held`` notice for today's held session, or ``None``.
+
+    alpha-engine-config-I14646: a session that held (its ``ok`` run record's
+    ``trader_session_served`` reads ``held: ...``) and is not running is
+    announced on the first tick that sees it, whatever the retry spacing."""
+    if HELD in f.reported or f.session.active not in ("inactive", "failed"):
+        return None
+    started = _started(f.session)
+    if started is None or started.astimezone(NEW_YORK).date() != local.date():
+        return None  # not run today: the run record is not today's session's
+    if f.run is None or f.run.get("calendar_date") not in (None, local.date().isoformat()):
+        return None  # a record written on another date (an after-hours hold)
+    held = held_reason(f.run)
+    if held is None or _finished(f) is not None:
+        return None
+    return Decision("page_held", _held_why(f, held), report=HELD, auto_fix=_held_plan(f, local, last))
+
+
+def _problem(f: Facts, local: dt.datetime, last: dt.datetime) -> tuple[Action, str] | Decision | None:
+    """``(restart|start, why)`` for a dead or stalled session; a Decision to stop there; None if healthy.
+
+    ``last`` is the last restart time today."""
     done = _finished(f)
     if done is not None:
+        if HELD in f.reported:
+            # A held retry served: the run record a serving session writes at
+            # its start is ok, so the day is done before its watch is judged.
+            # Said once, after the held page (alpha-engine-config-I14646).
+            return Decision("recovered", f"a retry served after the held notice: {done}", report=RECOVERED)
         return Decision("none", f"today's session is done: {done}")
     started = _started(f.session)
     started_today = started is not None and started.astimezone(NEW_YORK).date() == local.date()
@@ -278,9 +361,12 @@ def _problem(f: Facts, local: dt.datetime) -> tuple[Action, str] | Decision | No
         return "start", "the session has not run today (its last start was refused by its hours gate)"
     held = held_reason(f.run)
     if held is not None and f.session.result == "success" and f.stop_requested is False:
-        exited = f.session.stamp("ExecMainExitTimestamp") or started or f.now
-        why = f"the session held at {_hm(exited)} ET and served nothing ({held[:160]})"
+        exited = _exited(f)
+        why = _held_why(f, held)
         if f.now - exited < HELD_RETRY_EVERY:
+            page = _held_page(f, local, last)
+            if page is not None:
+                return page
             return Decision("none", f"{why}; retried from {_hm(exited + HELD_RETRY_EVERY)} ET")
         return "retry_held", why
     if f.session.result == "success":
@@ -318,10 +404,16 @@ def decide(f: Facts) -> Decision:
             return Decision("hard_stop", "a session this watchdog restarted is still running at 16:05 ET")
         return Decision("none", "16:05 pass: nothing this watchdog restarted is running")
     close = dt.datetime.combine(local.date(), session_close_et(local.date()), tzinfo=NEW_YORK)
-    last = (close - WINDOW_CLOSE_BEFORE).time()
+    last_at = close - WINDOW_CLOSE_BEFORE
+    last = last_at.time()
     if not WINDOW_OPEN <= local.time() <= last:
+        # Outside the restart window a held session is still announced, from
+        # the session's own start to the close (alpha-engine-config-I14646).
+        page = _held_page(f, local, last_at) if PAGE_OPEN <= local.time() < close.time() else None
+        if page is not None:
+            return page
         return Decision("none", f"{local:%H:%M} ET is outside the {WINDOW_OPEN:%H:%M}-{last:%H:%M} ET window")
-    found = _problem(f, local)
+    found = _problem(f, local, last_at)
     if found is None:  # pragma: no cover -- _problem always answers
         return Decision("none", "healthy")
     if isinstance(found, Decision):
@@ -529,6 +621,19 @@ def _instance_id(path: Path = INSTANCE_ID_FILE) -> str:
 def message(d: Decision, *, now: dt.datetime, restarts: int, command: str, held_retries: int = 0) -> tuple[str, str]:
     """``(text, auto_fix)`` for a decision that is reported."""
     at = _hm(now)
+    if d.action == "page_held":
+        body = f"*v2 trading session HELD: no orders until it serves*\nWhy: {d.reason}."
+        return brief_alert(
+            body,
+            CONSOLE_URL,
+            impact="no orders go out while the session is held",
+            auto_fix=d.auto_fix,
+            action=(
+                "publish what the hold names (the day's predictions feed, champion pointer or "
+                "construction inputs); the next held retry then trades the day. To start it "
+                f"at once after that: {command}"
+            ),
+        ), d.auto_fix
     if d.action == "retry_held":
         auto_fix = (
             f"started the session again at {at} ET (held retry {held_retries} of {MAX_HELD_RETRIES} today); "
@@ -637,7 +742,7 @@ def act(
             state.reported[:] = [r for r in state.reported if r not in DOWN_REPORTS]
             save_state(state_path, state)
         return Outcome(d, delivered)
-    if d.action in ("hold", "give_up"):
+    if d.action in ("hold", "give_up", "page_held"):
         if d.report in state.reported:
             return Outcome(d)
         text, auto_fix = message(
@@ -666,16 +771,22 @@ def act(
     result = run(["sudo", "-n", SYSTEMCTL, verb, "--no-block", SESSION_UNIT])
     if result.returncode != 0:
         d = Decision(d.action, f"{d.reason}; but `systemctl {verb}` failed ({result.stderr.strip()[:120]})")
-    elif d.action == "retry_held" and held_retries_used(state) > 1:
-        # One notice per held day: later retries are logged, not sent, so the
-        # channel is not paged every 20 minutes while the inputs are late. A
-        # retry that serves is visible as the day's trades; one that never
-        # does ends in the held_out notice.
+    elif d.action == "retry_held" and (held_retries_used(state) > 1 or HELD in state.reported):
+        # One notice per held day: the held page (or the first retry, when the
+        # page has not gone out) says it; later retries are logged, not sent,
+        # so the channel is not paged every 20 minutes while the inputs are
+        # late. A retry that serves is announced as running again; one that
+        # never does ends in the held_out notice.
         return Outcome(d)
     text, auto_fix = message(
         d, now=now, restarts=restarts_used(state), held_retries=held_retries_used(state), command=command
     )
-    return Outcome(d, send(text, auto_fix=auto_fix))
+    delivered = send(text, auto_fix=auto_fix)
+    if delivered and d.action == "retry_held" and HELD not in state.reported:
+        # This retry's notice announced the held day: no separate page follows.
+        state.reported.append(HELD)
+        save_state(state_path, state)
+    return Outcome(d, delivered)
 
 
 def tick(
@@ -706,7 +817,7 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
         return 2
     moment = now or dt.datetime.now(dt.UTC)
     local = moment.astimezone(NEW_YORK)
-    in_window = WINDOW_OPEN <= local.time() <= HARD_STOP_UNTIL
+    in_window = PAGE_OPEN <= local.time() <= HARD_STOP_UNTIL
     if not in_window or not is_trading_day(local.date()):
         logger.info("v2 session watchdog: %s ET is not a trading-day window; nothing to do", f"{local:%Y-%m-%d %H:%M}")
         return 0
