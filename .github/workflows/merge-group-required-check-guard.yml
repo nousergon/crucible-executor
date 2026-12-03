@@ -27,4 +27,4 @@ permissions:
 
 jobs:
   guard:
-    uses: nousergon/nousergon-lib/.github/workflows/merge-group-required-check-guard.yml@1b40bc3e22c59152f76294d3515b293d48d35518
+    uses: nousergon/nousergon-lib/.github/workflows/merge-group-required-check-guard.yml@6ba98ef933b8f5d70b538a0312f51ddbf050721c
