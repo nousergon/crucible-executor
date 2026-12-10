@@ -78,7 +78,7 @@ jobs:
       - name: Configure AWS credentials via OIDC (Telegram reader)
         id: telegram_role
         continue-on-error: true
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6
         with:
           role-to-assume: arn:aws:iam::711398986525:role/github-actions-trading-window-page
           aws-region: us-east-1
@@ -101,7 +101,7 @@ jobs:
       # Same identity this repo's changelog.yml already assumes; it holds
       # sns:Publish on alpha-engine-alerts. No new grant on it.
       - name: Configure AWS credentials via OIDC (publisher)
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6
         with:
           role-to-assume: arn:aws:iam::711398986525:role/github-actions-lambda-deploy
           aws-region: us-east-1
