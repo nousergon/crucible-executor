@@ -199,7 +199,8 @@ def test_a_held_day_is_retried_after_the_spacing() -> None:
 
 
 def test_a_held_day_waits_out_the_spacing() -> None:
-    d = w.decide(_facts(now=_at(9, 45), session=HELD, watch=None, run=HELD_RUN))
+    # Once the held page has gone out, the tick waits for the retry.
+    d = w.decide(_facts(now=_at(9, 45), session=HELD, watch=None, run=HELD_RUN, reported=frozenset({w.HELD})))
     assert d.action == "none" and "retried from 09:51 ET" in d.reason
 
 
@@ -682,3 +683,209 @@ def test_an_undelivered_back_up_notice_is_retried(tmp_path: Path) -> None:
     sends = _Sends()
     _tick(box, sends, tmp_path, now=_at(12, 5), objects=watch)
     assert len(sends.sent) == 1 and json.loads(state.read_text())["reported"] == []
+
+
+# --- a HELD session pages within one tick (alpha-engine-config-I14646) --------------
+#
+# The 2026-11 incident review (nous-ergon-ops-I2671): a session that holds (its
+# ``ok`` run record's ``trader_session_served`` is 0, ``held: ...``) read as
+# healthy. The watchdog now announces it on the first tick that sees it, from
+# the 09:30 start to the close, once a day, and never in place of a retry. The
+# 11-17 replay is synthetic: the reason is the shape the trader records.
+
+RUN_KEY = f"runs/trader.session/{DAY}/run.json"
+#: The 2026-11-17 hold: the session started at 09:30 and held at 09:31 because
+#: the day's construction inputs were not yet published.
+HELD_1117 = {
+    "status": "ok",
+    "calendar_date": TODAY.isoformat(),
+    "metrics": [
+        {
+            "name": "trader_session_served",
+            "value": 0.0,
+            "status": "OK",
+            "status_reason": "held: construction inputs for 2026-11-10 are not published",
+        }
+    ],
+}
+
+
+HOLD = _at(9, 31)
+
+
+def _held(ended: dt.datetime = HOLD, result: str = "success") -> Any:
+    return _session("inactive", result, ended=ended)
+
+
+def _held_facts(**kw: Any) -> w.Facts:
+    base: dict[str, Any] = {"session": _held(), "watch": None, "run": HELD_1117}
+    base.update(kw)
+    return _facts(**base)
+
+
+def test_a_hold_is_paged_on_the_first_tick_after_the_start_before_the_restart_window() -> None:
+    d = w.decide(_held_facts(now=_at(9, 35)))
+    assert d.action == "page_held" and d.report == w.HELD
+    assert "held at 09:31 ET and served nothing" in d.reason
+    assert "construction inputs" in d.reason
+    assert d.auto_fix.startswith("the watchdog starts it again from 09:51 ET, every 20 minutes")
+
+
+def test_a_hold_inside_the_window_is_paged_before_its_retry_is_due() -> None:
+    d = w.decide(_held_facts(now=_at(10, 0), session=_held(ended=_at(9, 50))))
+    assert d.action == "page_held" and "from 10:10 ET" in d.auto_fix
+
+
+def test_the_page_names_the_first_retry_at_the_window_open_at_the_earliest() -> None:
+    d = w.decide(_held_facts(now=_at(9, 31), session=_held(ended=_at(9, 20))))
+    assert d.action == "page_held" and "from 09:45 ET" in d.auto_fix
+
+
+def test_a_due_retry_is_never_delayed_by_the_page() -> None:
+    d = w.decide(_held_facts(now=_at(9, 55)))
+    assert d.action == "retry_held"
+
+
+@pytest.mark.parametrize(
+    ("kw", "why"),
+    [
+        ({"stop_requested": True}, "did not end cleanly"),
+        ({"session": _held(result="exit-code")}, "did not end cleanly"),
+        ({"held_retries": w.MAX_HELD_RETRIES}, "held retries for today are used"),
+        ({"kill_switch": ("engaged", "freeze since x")}, "kill switch is engaged"),
+        ({"now": _at(15, 52), "session": _held(ended=_at(15, 51))}, "no retry is left today"),
+    ],
+)
+def test_the_page_says_when_no_retry_follows(kw: dict[str, Any], why: str) -> None:
+    base: dict[str, Any] = {"now": _at(9, 35)}
+    base.update(kw)
+    d = w.decide(_held_facts(**base))
+    assert d.action == "page_held" and d.auto_fix.startswith("none: ") and why in d.auto_fix
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"reported": frozenset({w.HELD})},  # once a day
+        {"run": SERVED_RUN},  # it served
+        {"run": None},
+        {"run": {**HELD_1117, "calendar_date": "2026-11-10"}},  # an after-hours hold
+        {"session": _session()},  # running: a retry in flight
+        {"session": _session("activating", started=_at(9, 30))},
+        {"session": _session("inactive", started=_at(16, 0, dt.date(2026, 11, 10)))},
+        {"session": _session("inactive", started=None)},
+        {"watch": _watch("complete")},
+        {"now": _at(9, 25)},  # before the session's start
+    ],
+)
+def test_no_page_without_a_held_session_of_today(kw: dict[str, Any]) -> None:
+    base: dict[str, Any] = {"now": _at(9, 35)}
+    base.update(kw)
+    assert w.decide(_held_facts(**base)).action != "page_held"
+
+
+def test_a_record_without_a_calendar_date_still_pages() -> None:
+    d = w.decide(_held_facts(now=_at(9, 35), run=HELD_RUN))
+    assert d.action == "page_held"
+
+
+def test_a_retry_that_runs_after_the_page_is_announced_as_running_again() -> None:
+    d = w.decide(
+        _facts(
+            now=_at(10, 30),
+            session=_session(started=_at(10, 11)),
+            watch=_watch(updated=_at(10, 28)),
+            reported=frozenset({w.HELD}),
+        )
+    )
+    assert d.action == "recovered" and "after the held notice" in d.reason
+
+
+def test_the_1117_hold_pages_within_fifteen_minutes_and_once(tmp_path: Path) -> None:
+    """The 2026-11-17 day: held at 09:31, inputs late, a retry serves at 10:11."""
+    box, sends = _Box(dict(_held().props)), _Sends()
+    objects = {RUN_KEY: HELD_1117}
+
+    page = _tick(box, sends, tmp_path, now=_at(9, 35), objects=objects)
+    assert page.decision.action == "page_held" and page.delivered
+    assert _at(9, 35) - HOLD <= dt.timedelta(minutes=15)
+    ((text, auto_fix),) = sends.sent
+    assert "HELD" in text and "construction inputs" in text and "You:" in text
+    assert "systemctl start --no-block" in text and auto_fix in text
+    assert box.actions == []
+
+    for minute in (40, 45):  # the page is not repeated while the spacing runs
+        assert _tick(box, sends, tmp_path, now=_at(9, minute), objects=objects).decision.action == (
+            "none"
+        )
+    # The first retry is due at 09:51: it starts the session, quietly.
+    retry = _tick(box, sends, tmp_path, now=_at(9, 51), objects=objects)
+    assert retry.decision.action == "retry_held"
+    assert len(box.actions) == 1 and len(sends.sent) == 1
+    # The retry holds again at 09:52; the second retry at 10:12 is quiet too.
+    box.session = dict(_session("inactive", started=_at(9, 51), ended=_at(9, 52)).props)
+    assert _tick(box, sends, tmp_path, now=_at(10, 0), objects=objects).decision.action == "none"
+    assert _tick(box, sends, tmp_path, now=_at(10, 12), objects=objects).decision.action == (
+        "retry_held"
+    )
+    assert len(box.actions) == 2 and len(sends.sent) == 1
+    # The inputs landed: that retry serves (its run record is ok from its start).
+    box.session = dict(_session(started=_at(10, 12)).props)
+    served = {RUN_KEY: SERVED_RUN}
+    back = _tick(box, sends, tmp_path, now=_at(10, 15), objects=served)
+    assert back.decision.action == "recovered" and back.delivered
+    assert "running again" in sends.sent[-1][0] and "retry served" in sends.sent[-1][0]
+    assert len(sends.sent) == 2
+    state = json.loads((tmp_path / "2026-11-11.json").read_text())
+    assert w.HELD not in state["reported"]
+    # Once: the served day is then done and silent.
+    assert _tick(box, sends, tmp_path, now=_at(10, 20), objects=served).decision.action == "none"
+    assert len(sends.sent) == 2
+
+
+def test_an_undelivered_page_is_sent_again_on_the_next_tick(tmp_path: Path) -> None:
+    box = _Box(dict(_held().props))
+    objects = {RUN_KEY: HELD_1117}
+    assert not _tick(box, _Sends(ok=False), tmp_path, now=_at(9, 35), objects=objects).delivered
+    sends = _Sends()
+    assert _tick(box, sends, tmp_path, now=_at(9, 40), objects=objects).delivered
+    assert len(sends.sent) == 1
+
+
+def test_a_retry_notice_stands_in_for_an_undelivered_page(tmp_path: Path) -> None:
+    """Telegram down at the page: the retry still runs, and its notice is the page."""
+    box = _Box(dict(_held().props))
+    objects = {RUN_KEY: HELD_1117}
+    _tick(box, _Sends(ok=False), tmp_path, now=_at(9, 35), objects=objects)
+    sends = _Sends()
+    retry = _tick(box, sends, tmp_path, now=_at(9, 51), objects=objects)
+    assert retry.decision.action == "retry_held" and len(box.actions) == 1
+    ((text, _),) = sends.sent
+    assert "held; retried" in text
+    assert w.HELD in json.loads((tmp_path / "2026-11-11.json").read_text())["reported"]
+    # It holds again: no separate page follows.
+    box.session = dict(_session("inactive", started=_at(9, 51), ended=_at(9, 52)).props)
+    assert _tick(box, sends, tmp_path, now=_at(9, 55), objects=objects).decision.action == "none"
+    assert len(sends.sent) == 1
+
+
+def test_a_refused_held_retry_is_still_reported_after_the_page(tmp_path: Path) -> None:
+    box, sends = _Box(dict(_held().props), start_rc=1), _Sends()
+    objects = {RUN_KEY: HELD_1117}
+    _tick(box, sends, tmp_path, now=_at(9, 35), objects=objects)
+    retry = _tick(box, sends, tmp_path, now=_at(9, 51), objects=objects)
+    assert "failed" in retry.decision.reason and len(sends.sent) == 2
+
+
+def test_main_pages_from_the_session_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dt.datetime] = []
+
+    def tick(_store: object, *, now: dt.datetime, **_kw: object) -> w.Outcome:
+        seen.append(now)
+        return w.Outcome(w.Decision("page_held", "held"))
+
+    monkeypatch.setattr(w, "read_env_file", lambda _path: {})
+    monkeypatch.setattr(w, "open_store", lambda _env: _store({}))
+    monkeypatch.setattr(w, "tick", tick)
+    assert w.main([], now=_at(9, 30)) == 0 and seen == [_at(9, 30)]
+    assert w.main([], now=_at(9, 29)) == 0 and seen == [_at(9, 30)]
