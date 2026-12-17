@@ -20,7 +20,6 @@ from executor.eod_nav_link import (
     NavRestatement,
     checked_nav_change,
     ensure_eod_nav_link_columns,
-    eod_replacement_lines,
     nav_change,
     nav_number,
     next_eod_date,
@@ -667,11 +666,12 @@ def _write_eod(conn: sqlite3.Connection, eod: Mapping[str, object], *, path: str
     nav = nav_number(eod.get("portfolio_nav"))
     mark = nav_number(eod.get("nav_mark_correction_usd"))
     expected = nav_change(nav, prior_eod_nav(conn, date))
-    amount = checked_nav_change(date, path, nav_number(eod.get("nav_change_usd")), expected)
-    lines, delta = eod_replacement_lines(conn, date, nav, mark)
     old = conn.execute(
         """
-        SELECT portfolio_nav, CASE WHEN portfolio_nav IS NOT ? THEN
+        SELECT portfolio_nav, nav_mark_correction_usd, nav_change_usd,
+            CASE WHEN portfolio_nav IS ? THEN created_at END,
+            CASE WHEN portfolio_nav IS NOT ? OR nav_mark_restatement_pnl_usd IS NOT NULL
+                OR nav_basis_restatement_usd IS NOT NULL THEN
             json_insert(COALESCE(nav_link_restatement_history_json, '[]'), '$[#]',
                         json_object('path', ?, 'portfolio_nav', portfolio_nav,
                                     'nav_change_usd', nav_change_usd, 'daily_return_pct', daily_return_pct,
@@ -682,8 +682,15 @@ def _write_eod(conn: sqlite3.Connection, eod: Mapping[str, object], *, path: str
             ELSE nav_link_restatement_history_json END
         FROM eod_pnl WHERE date = ?
         """,
-        (nav, path, date),
+        (nav, nav, path, date),
     ).fetchone()
+    supplied = nav_number(eod.get("nav_change_usd"))
+    if supplied is None and expected is None and old is not None:
+        supplied = old[2]
+    amount = checked_nav_change(date, path, supplied, expected)
+    # A full reconcile rebuilds attribution from the session inputs. The
+    # successor still has its original attribution, so its opening-NAV
+    # adjustment is booked separately below.
     conn.execute(
         """
         INSERT OR REPLACE INTO eod_pnl
@@ -700,9 +707,8 @@ def _write_eod(conn: sqlite3.Connection, eod: Mapping[str, object], *, path: str
              dividend_receivable_usd,
              nav_ib_raw_usd, nav_mark_correction_usd, nav_mark_correction_json,
              nav_basis, nav_ib_usd, nav_settled_usd, nav_basis_diff_usd,
-             nav_basis_diff_bps, nav_mark_restatement_pnl_usd, nav_basis_restatement_usd,
-             nav_link_restatement_history_json, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             nav_basis_diff_bps, nav_link_restatement_history_json, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             date,
@@ -744,10 +750,8 @@ def _write_eod(conn: sqlite3.Connection, eod: Mapping[str, object], *, path: str
             eod.get("nav_settled_usd"),
             eod.get("nav_basis_diff_usd"),
             eod.get("nav_basis_diff_bps"),
-            lines.mark_usd or None,
-            lines.basis_usd or None,
-            old[1] if old else None,
-            datetime.now(UTC).isoformat(),
+            old[4] if old else None,
+            old[3] if old and old[3] is not None else datetime.now(UTC).isoformat(),
         ),
     )
     if old is None or old[0] != nav:
@@ -756,10 +760,9 @@ def _write_eod(conn: sqlite3.Connection, eod: Mapping[str, object], *, path: str
             changes[date] = NavRestatement()
         following = next_eod_date(conn, date)
         if following is not None:
-            changes[following] = (
-                NavRestatement(basis_usd=-(expected or 0.0)) if old is None
-                else NavRestatement(-delta.mark_usd, -delta.basis_usd)
-            )
+            nav_revision = (expected if old is None else nav_change(nav, old[0])) or 0.0
+            mark_revision = (mark or 0.0) - (old[1] or 0.0) if old is not None and nav_revision else 0.0
+            changes[following] = NavRestatement(-mark_revision, mark_revision - nav_revision)
         rederive_eod_nav_links(conn, changes, path=path)
 
 

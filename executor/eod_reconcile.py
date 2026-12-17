@@ -1339,11 +1339,8 @@ def run(
     late). The audit pass itself calls ``run(..., run_audit=False)`` so the
     re-reconcile can't recurse.
     """
-    from typing import cast
-
     from executor.eod_nav_link import (
         NavRestatement,
-        eod_replacement_lines,
         legacy_nav_link_repairs,
         read_eod_twr_rows,
         rederive_eod_nav_links,
@@ -2361,10 +2358,6 @@ def run(
     # corporate action, or similar — surface it loudly instead of burying it
     # in cash return.
     nav_reconciliation: dict = {}
-    nav_restatement, _ = eod_replacement_lines(
-        conn, cast(str, run_date), cast(float, nav),
-        mark_correction["correction_usd"] if mark_correction["applied"] else None,
-    )
     if prior_nav is not None:
         total_nav_change = nav - prior_nav
         total_day_usd = sum(p.get("daily_return_usd", 0) for p in positions.values())
@@ -2398,7 +2391,6 @@ def run(
         # once (alpha-engine-config-I8188, defect 3).
         unattributed_usd = (
             total_nav_change - total_day_usd - interest_usd + dividend_timing_usd
-            - nav_restatement.mark_usd - nav_restatement.basis_usd
         )
 
         # ── Pricing & timing reconciliation ──────────────────────────────────
@@ -2519,8 +2511,6 @@ def run(
 
         nav_reconciliation = {
             "nav_change_usd": total_nav_change,
-            "nav_mark_restatement_pnl_usd": nav_restatement.mark_usd or None,
-            "nav_basis_restatement_usd": nav_restatement.basis_usd or None,
             "position_pnl_usd": total_day_usd,
             "interest_usd": interest_usd,
             "dividend_usd": dividend_usd,
@@ -3198,7 +3188,9 @@ def run(
         twr_rows = read_eod_twr_rows(conn)
         heal_plan = plan_twr_self_heal(twr_rows)
         repairs = {correction["date"]: NavRestatement() for correction in heal_plan["corrections"]}
-        repaired_links = rederive_eod_nav_links(conn, repairs, path="eod_reconcile.twr_self_heal")
+        repaired_links = rederive_eod_nav_links(
+            conn, repairs, path="eod_reconcile.twr_self_heal", preserve_nav_change_coverage=True,
+        )
     for correction in heal_plan["corrections"]:
         logger.warning(
             "TWR self-heal: %s daily_return_pct %+.6f%% -> %+.6f%% "

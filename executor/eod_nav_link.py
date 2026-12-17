@@ -83,28 +83,6 @@ def nav_number(value: object) -> float | None:
     raise TypeError(f"Expected a numeric EOD ledger value, got {value!r}")
 
 
-def eod_replacement_lines(
-    conn: sqlite3.Connection,
-    date: str,
-    nav: float | None,
-    mark: float | None,
-) -> tuple[NavRestatement, NavRestatement]:
-    """Return the row's accumulated restatement lines and this rerun's change."""
-    old = conn.execute(
-        "SELECT portfolio_nav, nav_mark_correction_usd, nav_mark_restatement_pnl_usd, "
-        "nav_basis_restatement_usd FROM eod_pnl WHERE date = ?",
-        (date,),
-    ).fetchone()
-    if old is None:
-        return NavRestatement(), NavRestatement()
-    nav_delta = nav_change(nav, old[0]) or 0.0
-    mark_delta = (mark or 0.0) - (old[1] or 0.0) if nav_delta else 0.0
-    return (
-        NavRestatement((old[2] or 0.0) + mark_delta, (old[3] or 0.0) + nav_delta - mark_delta),
-        NavRestatement(mark_delta, nav_delta - mark_delta),
-    )
-
-
 def add_nav_restatement(
     conn: sqlite3.Connection,
     changes: dict[str, NavRestatement],
@@ -134,12 +112,14 @@ def rederive_eod_nav_links(
     changes: Mapping[str, NavRestatement],
     *,
     path: str,
+    preserve_nav_change_coverage: bool = False,
 ) -> set[str]:
     """Re-derive each affected NAV change, return and alpha in the caller's transaction.
 
     The two restatement P&L lines are changes to the previously attributed link.
     Save the previous values on each changed row so it can be restored from the
-    ledger. The first row is an anchor and has no return link.
+    ledger. A link requires NAV at both endpoints. The TWR self-heal also
+    preserves missing dollar moves on rows from before P&L attribution.
     """
     updated: set[str] = set()
     for date, delta in changes.items():
@@ -154,8 +134,12 @@ def rederive_eod_nav_links(
         nav, before, old_return, spy, old_alpha, old_mark, old_basis = row
         prior = prior_eod_nav(conn, date)
         expected = nav_change(nav, prior)
+        if expected is None:
+            continue
         amount = checked_nav_change(date, path, None, expected)
-        daily = expected / prior * 100.0 if expected is not None and prior else None
+        if preserve_nav_change_coverage and before is None:
+            amount = before
+        daily = expected / prior * 100.0 if prior else None
         alpha = daily - spy if daily is not None and spy is not None else None
         mark = ((old_mark or 0.0) + delta.mark_usd) or None
         basis = ((old_basis or 0.0) + delta.basis_usd) or None
