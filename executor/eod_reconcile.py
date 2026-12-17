@@ -1506,18 +1506,6 @@ def run(
 
     conn = init_db(db_path)
 
-    # Repair known stale links before a rerun can replace one of those rows.
-    # Keep the existing TWR ceiling even for the incident recovery.
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        legacy_repairs = legacy_nav_link_repairs(conn)
-        if legacy_repairs:
-            for refusal in plan_twr_self_heal(read_eod_twr_rows(conn))["refused"]:
-                legacy_repairs.pop(refusal["date"], None)
-            repaired = rederive_eod_nav_links(conn, legacy_repairs, path="eod_reconcile.nav_link_repair")
-            if repaired:
-                logger.info("Repaired stale P&L NAV links for %s", ", ".join(sorted(repaired)))
-
     # Load EOD state from S3 snapshot keyed by run_date.
     #
     # 2026-04-28 (Phase 2 of EOD-SF cutover): replaced the live IB-read
@@ -1569,6 +1557,18 @@ def run(
                 context={"site": "eod_load_snapshot", "run_date": run_date},
             )
         raise RuntimeError(msg)
+
+    # Repair known stale links before a rerun can replace one of those rows.
+    # Keep the existing TWR ceiling even for the incident recovery.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        legacy_repairs = legacy_nav_link_repairs(conn)
+        if legacy_repairs:
+            for refusal in plan_twr_self_heal(read_eod_twr_rows(conn))["refused"]:
+                legacy_repairs.pop(refusal["date"], None)
+            repaired = rederive_eod_nav_links(conn, legacy_repairs, path="eod_reconcile.nav_link_repair")
+            if repaired:
+                logger.info("Repaired stale P&L NAV links for %s", ", ".join(sorted(repaired)))
 
     account = snapshot["account"]
     nav = account["net_liquidation"]
