@@ -476,11 +476,11 @@ class TestGatewayReadinessWait:
         with pytest.raises(GatewayNotReadyError, match="looked at on the box"):
             client._connect_when_ready(30, probe=probe, sleep=clock.sleep, monotonic=clock.monotonic)
 
-    def test_warning_2172_during_the_wait_is_reported(self, monkeypatch):
-        import executor.ibkr as ibkr_mod
+    def test_warning_2172_during_the_wait_is_reported_once_after_connect(self, monkeypatch):
+        import executor.ibgateway_health as health
 
         seen = []
-        monkeypatch.setattr(ibkr_mod, "report_ib_warning", lambda code, message: seen.append((code, message)))
+        monkeypatch.setattr(health, "report_ib_warning", lambda code, message, **_k: seen.append((code, message)))
         gateway = _ColdGateway(["ready"])
         real_connect = gateway.connect
 

@@ -99,12 +99,34 @@ def test_past_the_date_still_alerts():
     assert "-2 day(s)" in alerts.calls[0]["message"]
 
 
-def test_one_alert_per_date_per_process():
+def test_one_alert_per_date_and_severity_per_day():
     alerts = _Alerts()
     today = DESUPPORT - dt.timedelta(days=10)
     assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
     assert not h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
     assert len(alerts.calls) == 1
+    # The next day alerts again (a standing condition is re-raised daily).
+    assert h.report_ib_warning(2172, WARNING_2172, today=today + dt.timedelta(days=1), alert=alerts)
+    assert len(alerts.calls) == 2
+
+
+def test_the_dedup_key_names_date_severity_and_day_with_a_day_window():
+    alerts = _Alerts()
+    today = DESUPPORT - dt.timedelta(days=20)
+    h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
+    (call,) = alerts.calls
+    assert call["dedup_key"] == "ib-2172-2026-12-15-warning-2026-11-25"
+    assert call["dedup_window_min"] == 24 * 60
+
+
+def test_the_14_day_error_fires_after_the_warning_in_one_process():
+    """A warning already sent today for this date does not hold back the error."""
+    alerts = _Alerts()
+    today = DESUPPORT - dt.timedelta(days=14)
+    h._ALERTED.add((DESUPPORT, False, today))  # the 45-day warning, sent earlier today
+    assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
+    assert [c["severity"] for c in alerts.calls] == ["error"]
+    assert alerts.calls[0]["dedup_key"].endswith("-error-2026-12-01")
 
 
 @pytest.mark.parametrize("code", [2104, 10141, "not-a-code", None])
@@ -121,15 +143,27 @@ def test_a_failing_alert_never_raises_and_retries_next_time():
     assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts) is True
 
 
-def test_watch_reports_while_connected_and_detaches():
+def test_watch_publishes_only_after_the_block_and_detaches():
     handlers: list = []
     ib = SimpleNamespace(errorEvent=SimpleNamespace(connect=handlers.append, disconnect=handlers.remove))
     alerts = _Alerts()
     with h.desupport_watch(ib, alert=alerts):
         (handler,) = handlers
         handler(-1, 2172, WARNING_2172, None)
+        handler(-1, 2104, "Market data farm connection is OK", None)
+        assert alerts.calls == []  # nothing is published inside the ib_insync callback
     assert handlers == []
     assert len(alerts.calls) == 1  # the real clock is past 2026-12-15 minus 45 days
+
+
+def test_watch_reports_even_when_the_connect_raises():
+    handlers: list = []
+    ib = SimpleNamespace(errorEvent=SimpleNamespace(connect=handlers.append, disconnect=handlers.remove))
+    alerts = _Alerts()
+    with pytest.raises(TimeoutError), h.desupport_watch(ib, alert=alerts):
+        handlers[0](-1, 2172, WARNING_2172, None)
+        raise TimeoutError()
+    assert handlers == [] and len(alerts.calls) == 1
 
 
 def test_watch_tolerates_a_client_without_error_event():

@@ -23,7 +23,7 @@ from datetime import datetime
 
 from ib_insync import IB, MarketOrder, Stock
 
-from executor.ibgateway_health import desupport_watch, gateway_human_action, report_ib_warning
+from executor.ibgateway_health import desupport_watch, gateway_human_action
 from executor.retry import retry
 
 logger = logging.getLogger(__name__)
@@ -281,7 +281,6 @@ class IBKRClient:
 
         def _on_error(_req_id: int, code: int, message: str, *_rest: object) -> None:
             errors.append((code, message))
-            report_ib_warning(code, message)
 
         error_event = getattr(self.ib, "errorEvent", None)
         if error_event is not None:
@@ -337,10 +336,11 @@ class IBKRClient:
             return f"API port {self._port} not listening yet (gateway still starting)"
         self.ib.disconnect()  # clean slate, so the clientId is free
         try:
-            self.ib.connect(
-                self._host, self._port, clientId=self._client_id,
-                timeout=GATEWAY_CONNECT_TIMEOUT_SECONDS,
-            )
+            with desupport_watch(self.ib):
+                self.ib.connect(
+                    self._host, self._port, clientId=self._client_id,
+                    timeout=GATEWAY_CONNECT_TIMEOUT_SECONDS,
+                )
         except (ConnectionError, TimeoutError) as exc:
             self.ib.disconnect()
             if _saw_disclaimer(errors):

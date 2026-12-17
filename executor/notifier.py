@@ -377,14 +377,19 @@ def publish_ops_alert(
     severity: str,
     source: str,
     dedup_key: str | None = None,
+    dedup_window_min: int | None = None,
 ) -> None:
     """Dual-channel ops alert: SNS via alerts.publish + Telegram via flow-doctor.
+
+    ``dedup_window_min`` overrides ``alerts.publish``'s own dedup window for
+    ``dedup_key``; left as None, the library default applies.
 
     Migration arc: config#1740 T3 — retire raw ``telegram=True`` fan-out to
     General; executor flow-doctor.yaml routes by severity to forum topics.
     """
     from nousergon_lib import alerts as _alerts
 
+    window = {} if dedup_window_min is None else {"dedup_window_min": dedup_window_min}
     _alerts.publish(
         message=message,
         severity=severity,
@@ -392,6 +397,7 @@ def publish_ops_alert(
         sns=True,
         telegram=False,
         dedup_key=dedup_key,
+        **window,
     )
     fd = get_flow_doctor()
     if fd is None:

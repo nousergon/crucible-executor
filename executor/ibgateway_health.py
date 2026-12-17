@@ -54,8 +54,13 @@ UPGRADE_SCRIPT = "infrastructure/upgrade-ibgateway.sh"
 RETIRED_BUILD_ACTION = f"IB retired this gateway build: run {UPGRADE_SCRIPT} on the trader box"
 HUMAN_ACTION_RETIRED_BUILD = f"HUMAN ACTION: {RETIRED_BUILD_ACTION}"
 
-#: Desupport dates already alerted on by this process: one alert per date.
-_ALERTED: set[dt.date] = set()
+#: The alert's dedup window: one alert per (date, severity) per day, across
+#: processes (the marker lives in alerts.publish's S3 dedup store).
+DEDUP_WINDOW_MIN = 24 * 60
+
+#: (desupport date, act, UTC day) already alerted on by this process. Keyed on
+#: ``act`` too, so the 14-day error still fires after the 45-day warning.
+_ALERTED: set[tuple[dt.date, bool, dt.date]] = set()
 
 Alert = Callable[..., None]
 
@@ -77,10 +82,17 @@ def desupport_days_left(message: str, today: dt.date) -> int | None:
     return None if when is None else (when - today).days
 
 
-def _default_alert(message: str, *, severity: str, source: str, dedup_key: str | None = None) -> None:
+def _default_alert(
+    message: str,
+    *,
+    severity: str,
+    source: str,
+    dedup_key: str | None = None,
+    dedup_window_min: int | None = None,
+) -> None:
     from executor.notifier import publish_ops_alert
 
-    publish_ops_alert(message, severity=severity, source=source, dedup_key=dedup_key)
+    publish_ops_alert(message, severity=severity, source=source, dedup_key=dedup_key, dedup_window_min=dedup_window_min)
 
 
 def report_ib_warning(
@@ -92,7 +104,8 @@ def report_ib_warning(
 ) -> bool:
     """Alert on IB warning 2172 when the desupport date is near. True if it alerted.
 
-    Called from an ``errorEvent`` handler, so it never raises.
+    Called by :func:`desupport_watch` after the connect returns, never from
+    inside an ``errorEvent`` callback. It never raises.
     """
     try:
         if not isinstance(code, int | str) or str(code).strip() != str(IB_WARNING_DESUPPORT):
@@ -102,7 +115,8 @@ def report_ib_warning(
         if when is None:
             logger.warning("IB warning 2172 carried no desupport date: %s", text[:200])
             return False
-        days = (when - (today or dt.datetime.now(dt.UTC).date())).days
+        today = today or dt.datetime.now(dt.UTC).date()
+        days = (when - today).days
         if days > DESUPPORT_ALERT_DAYS:
             logger.info("IB Gateway build desupported on %s (%d days away): %s", when, days, text[:200])
             return False
@@ -112,9 +126,9 @@ def report_ib_warning(
             days,
             text[:200],
         )
-        if when in _ALERTED:
-            return False
         act = days <= DESUPPORT_ACT_DAYS
+        if (when, act, today) in _ALERTED:
+            return False
         body = (
             f"IB Gateway build desupported on {when.isoformat()} ({days} day(s) away)\n"
             f"IB warning 2172: {text[:300]}\n"
@@ -126,13 +140,15 @@ def report_ib_warning(
                 else f"You: plan the upgrade ({UPGRADE_SCRIPT} on the trader box) before that date."
             )
         )
+        severity = "error" if act else "warning"
         (alert or _default_alert)(
             body,
-            severity="error" if act else "warning",
+            severity=severity,
             source="ibgateway_desupport",
-            dedup_key=f"ib-2172-{when.isoformat()}-{'act' if act else 'warn'}",
+            dedup_key=f"ib-2172-{when.isoformat()}-{severity}-{today.isoformat()}",
+            dedup_window_min=DEDUP_WINDOW_MIN,
         )
-        _ALERTED.add(when)
+        _ALERTED.add((when, act, today))
         return True
     except Exception as exc:  # noqa: BLE001 -- an errorEvent handler must never raise
         logger.warning("IB warning 2172 check failed: %s: %s", type(exc).__name__, exc)
@@ -141,10 +157,16 @@ def report_ib_warning(
 
 @contextlib.contextmanager
 def desupport_watch(ib: object, *, alert: Alert | None = None) -> Generator[None]:
-    """Report IB warning 2172 for every message ``ib`` emits inside the block."""
+    """Report IB warning 2172 for the messages ``ib`` emits inside the block.
+
+    The ``errorEvent`` callback only records the warning; the report (and its
+    alert publish) runs after the block ends, outside ib_insync's event loop.
+    """
+    seen: list[tuple[object, object]] = []
 
     def _on_error(_req_id: object, code: object, message: object = "", *_rest: object) -> None:
-        report_ib_warning(code, message, alert=alert)
+        if str(code).strip() == str(IB_WARNING_DESUPPORT):
+            seen.append((code, message))
 
     error_event = getattr(ib, "errorEvent", None)
     if error_event is not None:
@@ -154,6 +176,8 @@ def desupport_watch(ib: object, *, alert: Alert | None = None) -> Generator[None
     finally:
         if error_event is not None:
             error_event.disconnect(_on_error)
+        for code, message in seen:
+            report_ib_warning(code, message, alert=alert)
 
 
 def retired_build_in_ibc_log(log_dir: Path | None = None) -> bool:
