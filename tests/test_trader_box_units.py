@@ -17,6 +17,7 @@ merge onto the box that trades v1:
 from __future__ import annotations
 
 import configparser
+import datetime as dt
 import re
 import subprocess
 from pathlib import Path
@@ -536,7 +537,8 @@ def test_the_watchdog_is_an_ec2_user_oneshot_on_its_own_timer() -> None:
     unit = _unit(SYSTEMD / f"{WATCHDOG}.service")
     service = unit["Service"]
     assert service["Type"] == "oneshot" and service["User"] == "ec2-user"
-    assert service["ExecStart"] == f"{EXECUTOR_PYTHON} -m executor.v2_session_watchdog"
+    text = (SYSTEMD / f"{WATCHDOG}.service").read_text()
+    assert f"ExecStart={EXECUTOR_PYTHON} -m executor.v2_session_watchdog" in text.splitlines()
     assert "EnvironmentFile" not in service and "ExecStartPre" not in service
     assert unit["Unit"]["OnFailure"] == f"{FAILURE_NOTIFIER}%n.service"
     timer = _unit(SYSTEMD / f"{WATCHDOG}.timer")["Timer"]
@@ -587,6 +589,7 @@ def test_the_release_alerts_ride_the_watchdog_tick_and_never_stop_it() -> None:
     assert lines == [
         f"-{EXECUTOR_PYTHON} -m executor.v2_release_alert",
         f"{EXECUTOR_PYTHON} -m executor.v2_session_watchdog",
+        f"-{EXECUTOR_PYTHON} -m executor.v2_preopen_gateway",
     ]
     from executor import v2_release_alert as r
     from executor import v2_session_watchdog as w
@@ -594,6 +597,29 @@ def test_the_release_alerts_ride_the_watchdog_tick_and_never_stop_it() -> None:
     # It catches the 15:55 expiry releases in the watchdog's 16:05 pass.
     assert r.WINDOW_CLOSE >= w.HARD_STOP_UNTIL
     assert r.STATE_DIR.parent == w.STATE_DIR.parent and r.STATE_DIR != w.STATE_DIR
+
+
+def test_the_preopen_gateway_check_rides_the_watchdogs_pre_open_ticks_and_never_stops_it() -> None:
+    """alpha-engine-config-I15808: a dead or retired gateway pages before the
+    09:30 session, not at it. No new timer: the watchdog already fires at
+    09:00-09:25, when it and the release alerts have nothing to do. Its check
+    runs LAST and ``-``-prefixed, so it never stops or delays either of them."""
+    text = (SYSTEMD / f"{WATCHDOG}.service").read_text()
+    lines = re.findall(r"^ExecStart=(.+)$", text, re.M)
+    assert lines[-1] == f"-{EXECUTOR_PYTHON} -m executor.v2_preopen_gateway"
+    from executor import v2_preopen_gateway as p
+    from executor import v2_release_alert as r
+    from executor import v2_session_watchdog as w
+
+    first = _calendars(WATCHDOG)[0]
+    assert first.startswith("Mon..Fri *-*-* 09..") and p.WINDOW_OPEN == dt.time(9, 0)
+    # Its window ends where the session starts and where the others begin acting.
+    session_start = _start_minutes(SESSION)
+    assert p.WINDOW_CLOSE.hour * 60 + p.WINDOW_CLOSE.minute == session_start
+    assert p.WINDOW_CLOSE <= r.WINDOW_OPEN and p.WINDOW_CLOSE < w.WINDOW_OPEN
+    # Its bounded wait ends inside the unit's own budget, before the next tick.
+    assert p.WAIT.total_seconds() < _timeout_minutes(WATCHDOG) * 60 / 2
+    assert p.STATE_DIR.parent == w.STATE_DIR.parent and p.STATE_DIR not in (w.STATE_DIR, r.STATE_DIR)
 
 
 def test_the_watchdog_attributes_its_sends_to_its_registry_row() -> None:
