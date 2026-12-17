@@ -1560,26 +1560,47 @@ def apply_historical_mark_restatement(
     ``nav_ib_raw_usd`` holds the pre-restatement ``portfolio_nav``, so the whole
     restatement is reversible from the ledger alone.
     """
+    from executor.eod_nav_link import (
+        NavRestatement,
+        add_nav_restatement,
+        ensure_eod_nav_link_columns,
+        rederive_eod_nav_links,
+    )
+
+    restatements = plan.get("restatements", [])
+    if not restatements:
+        return {"nav_rows_written": 0, "chain_rows_written": 0}
+    if plan.get("chain_refused"):
+        dates = ", ".join(str(row["date"]) for row in plan["chain_refused"])
+        raise ValueError(f"historical mark restatement: benchmark missing for {dates}")
+
     n_nav = 0
-    for r in plan.get("restatements", []):
-        conn.execute(
-            "UPDATE eod_pnl SET portfolio_nav=?, nav_ib_raw_usd=?, "
-            "nav_mark_correction_usd=?, nav_mark_correction_json=? WHERE date=?",
-            (
-                r["portfolio_nav"], r["nav_ib_raw_usd"], r["nav_mark_correction_usd"],
-                json.dumps(r["nav_mark_correction_json"], default=str), r["date"],
-            ),
+    changes: dict[str, NavRestatement] = {}
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        ensure_eod_nav_link_columns(conn)
+        for r in restatements:
+            result = conn.execute(
+                "UPDATE eod_pnl SET portfolio_nav=?, nav_ib_raw_usd=?, "
+                "nav_mark_correction_usd=?, nav_mark_correction_json=? "
+                "WHERE date=? AND portfolio_nav=? AND nav_mark_correction_json IS NULL",
+                (
+                    r["portfolio_nav"], r["nav_ib_raw_usd"], r["nav_mark_correction_usd"],
+                    json.dumps(r["nav_mark_correction_json"], default=str), r["date"],
+                    r["nav_ib_raw_usd"],
+                ),
+            )
+            if result.rowcount:
+                add_nav_restatement(
+                    conn, changes, str(r["date"]),
+                    NavRestatement(mark_usd=float(r["nav_mark_correction_usd"])),
+                )
+                n_nav += 1
+        updated = rederive_eod_nav_links(
+            conn, changes, path="pnl_measurement_backfill.apply_historical_mark_restatement",
         )
-        n_nav += 1
-    n_chain = 0
-    for c in plan.get("chain", []):
-        conn.execute(
-            "UPDATE eod_pnl SET daily_return_pct=?, daily_alpha_pct=? WHERE date=?",
-            (c["daily_return_pct_to"], c["daily_alpha_pct_to"], c["date"]),
-        )
-        n_chain += 1
-    conn.commit()
-    return {"nav_rows_written": n_nav, "chain_rows_written": n_chain}
+    return {"nav_rows_written": n_nav, "chain_rows_written": len(updated)}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

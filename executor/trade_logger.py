@@ -11,9 +11,21 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 import boto3
+
+from executor.eod_nav_link import (
+    NavRestatement,
+    checked_nav_change,
+    ensure_eod_nav_link_columns,
+    nav_change,
+    nav_number,
+    next_eod_date,
+    prior_eod_nav,
+    rederive_eod_nav_links,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +369,9 @@ def init_db(db_path: str) -> sqlite3.Connection:
             else:
                 logging.getLogger(__name__).error("Migration failed: %s — %s", migration.strip()[:80], e)
                 raise
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_eod_nav_link_columns(conn)
     for migration in _RISK_EVENTS_MIGRATIONS:
         try:
             conn.execute(migration)
@@ -624,7 +639,9 @@ def _as_int_flag(value: object) -> int | None:
     return 1 if value else 0
 
 
-def log_eod(conn: sqlite3.Connection, eod: dict) -> None:
+def log_eod(
+    conn: sqlite3.Connection, eod: Mapping[str, object], *, path: str = "trade_logger.log_eod",
+) -> None:
     """Insert or replace an EOD P&L record.
 
     Phase 2 transparency-inventory adds 6 attribution fields:
@@ -634,7 +651,46 @@ def log_eod(conn: sqlite3.Connection, eod: dict) -> None:
                                     headline metric — gate is ≤1%)
     All optional for back-compat with legacy callers.
     """
+    # Establish the transaction before reading the predecessor. A second
+    # writer cannot interleave a NAV change between validation and persistence.
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        _write_eod(conn, eod, path=path)
+
+
+def _write_eod(conn: sqlite3.Connection, eod: Mapping[str, object], *, path: str) -> None:
     import json
+
+    date = str(eod["date"])
+    nav = nav_number(eod.get("portfolio_nav"))
+    mark = nav_number(eod.get("nav_mark_correction_usd"))
+    expected = nav_change(nav, prior_eod_nav(conn, date))
+    old = conn.execute(
+        """
+        SELECT portfolio_nav, nav_mark_correction_usd, nav_change_usd,
+            CASE WHEN portfolio_nav IS ? THEN created_at END,
+            CASE WHEN portfolio_nav IS NOT ? OR nav_mark_restatement_pnl_usd IS NOT NULL
+                OR nav_basis_restatement_usd IS NOT NULL THEN
+            json_insert(COALESCE(nav_link_restatement_history_json, '[]'), '$[#]',
+                        json_object('path', ?, 'portfolio_nav', portfolio_nav,
+                                    'nav_change_usd', nav_change_usd, 'daily_return_pct', daily_return_pct,
+                                    'daily_alpha_pct', daily_alpha_pct,
+                                    'nav_mark_correction_usd', nav_mark_correction_usd,
+                                    'nav_mark_restatement_pnl_usd', nav_mark_restatement_pnl_usd,
+                                    'nav_basis_restatement_usd', nav_basis_restatement_usd))
+            ELSE nav_link_restatement_history_json END
+        FROM eod_pnl WHERE date = ?
+        """,
+        (nav, nav, path, date),
+    ).fetchone()
+    supplied = nav_number(eod.get("nav_change_usd"))
+    if supplied is None and expected is None and old is not None:
+        supplied = old[2]
+    amount = checked_nav_change(date, path, supplied, expected)
+    # A full reconcile rebuilds attribution from the session inputs. The
+    # successor still has its original attribution, so its opening-NAV
+    # adjustment is booked separately below.
     conn.execute(
         """
         INSERT OR REPLACE INTO eod_pnl
@@ -651,13 +707,12 @@ def log_eod(conn: sqlite3.Connection, eod: dict) -> None:
              dividend_receivable_usd,
              nav_ib_raw_usd, nav_mark_correction_usd, nav_mark_correction_json,
              nav_basis, nav_ib_usd, nav_settled_usd, nav_basis_diff_usd,
-             nav_basis_diff_bps,
-             created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             nav_basis_diff_bps, nav_link_restatement_history_json, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            eod["date"],
-            eod.get("portfolio_nav"),
+            date,
+            nav,
             eod.get("daily_return_pct"),
             eod.get("spy_return_pct"),
             eod.get("daily_alpha_pct"),
@@ -667,7 +722,7 @@ def log_eod(conn: sqlite3.Connection, eod: dict) -> None:
             eod.get("accrued_interest"),
             eod.get("unrealized_pnl"),
             eod.get("realized_pnl"),
-            eod.get("nav_change_usd"),
+            amount,
             eod.get("position_pnl_usd"),
             eod.get("interest_usd"),
             eod.get("dividend_usd"),
@@ -679,10 +734,10 @@ def log_eod(conn: sqlite3.Connection, eod: dict) -> None:
             eod.get("commission_usd"),
             eod.get("slippage_usd"),
             eod.get("traded_notional_usd"),
-            _as_int_flag(eod.get("commission_available")),  # pyright: ignore[reportUnknownArgumentType] -- eod is untyped; param annotated on touch (I12607)
+            _as_int_flag(eod.get("commission_available")),
             eod.get("daily_return_net_pct"),
             eod.get("daily_return_gross_pct"),
-            _as_int_flag(eod.get("dividend_accrual_available")),  # pyright: ignore[reportUnknownArgumentType] -- eod is untyped; param annotated on touch (I12607)
+            _as_int_flag(eod.get("dividend_accrual_available")),
             eod.get("spy_dividend_per_share"),
             eod.get("integrity_breach_json"),
             eod.get("dividend_timing_usd"),
@@ -695,10 +750,20 @@ def log_eod(conn: sqlite3.Connection, eod: dict) -> None:
             eod.get("nav_settled_usd"),
             eod.get("nav_basis_diff_usd"),
             eod.get("nav_basis_diff_bps"),
-            datetime.now(UTC).isoformat(),
+            old[4] if old else None,
+            old[3] if old and old[3] is not None else datetime.now(UTC).isoformat(),
         ),
     )
-    conn.commit()
+    if old is None or old[0] != nav:
+        changes: dict[str, NavRestatement] = {}
+        if old is not None:
+            changes[date] = NavRestatement()
+        following = next_eod_date(conn, date)
+        if following is not None:
+            nav_revision = (expected if old is None else nav_change(nav, old[0])) or 0.0
+            mark_revision = (mark or 0.0) - (old[1] or 0.0) if old is not None and nav_revision else 0.0
+            changes[following] = NavRestatement(-mark_revision, mark_revision - nav_revision)
+        rederive_eod_nav_links(conn, changes, path=path)
 
 
 # Exit reasons that are hard-risk overrides, not alpha decisions. A name cut

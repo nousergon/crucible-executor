@@ -25,6 +25,8 @@ earned it (``spy_frac := spy_return/100``)::
     rotation (exited)   : Σ (exit_px - prior_close)*sold - spy_frac * prior_close*sold
     cash                : interest_usd       - spy_frac * idle_cash
     pricing & timing    : pricing_timing_usd                  (no SPY base)
+    mark restatement    : nav_mark_restatement_pnl_usd          (no SPY base)
+    basis restatement   : nav_basis_restatement_usd             (no SPY base)
     unattributed (true) : unattributed_usd - rotation_realized - pricing_timing
 
 where ``retained_i := min(prior_shares_i, today_shares_i)`` (a trim's sold
@@ -32,7 +34,7 @@ portion is benchmarked in *rotation*; a same-day-entered name carries no prior
 SPY base — the cash sleeve bore its opportunity cost), and ``idle_cash :=
 prior_nav − Σ prior-holdings MV`` is genuine idle cash only. The SPY bases sum to
 ``prior_nav`` and the dollar parts sum to ``nav_change_usd`` (the EOD-reconcile
-identity ``nav_change = position_pnl + interest + unattributed``), so the sleeves
+identity adds position P&L, interest, unattributed P&L and both restatement lines), so the sleeves
 sum to ``dollar_alpha`` exactly.
 
 **Why the "pricing & timing" sleeve exists (the headline fix).** The book is
@@ -99,8 +101,8 @@ import json
 import logging
 import math
 import sqlite3
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Collection, Mapping
+from typing import Any, cast
 
 import boto3
 
@@ -247,7 +249,7 @@ def _trade_attribution_price(t: Mapping[str, Any] | dict) -> tuple[float | None,
     return None, False
 
 
-def _weighted_prices(trades_today: list[dict] | None, actions, side_word: str) -> dict[str, float]:
+def _weighted_prices(trades_today: list[dict] | None, actions: Collection[str], side_word: str) -> dict[str, float]:
     agg: dict[str, list[float]] = {}
     for t in trades_today or []:
         action = str(t.get("action", "")).upper()
@@ -378,10 +380,10 @@ def compute_rotation_realized(
     return realized
 
 
-def _is_finite(value) -> bool:
+def _is_finite(value: object) -> bool:
     """True only for a real, finite number — None/str/NaN/inf are all False."""
     try:
-        return math.isfinite(float(value))
+        return math.isfinite(float(cast(float, value)))
     except (TypeError, ValueError):
         return False
 
@@ -398,6 +400,8 @@ def compute_alpha_attribution(
     trades_today: list[dict] | None = None,
     pricing_timing_usd: float = 0.0,
     pricing_timing_available: bool = False,
+    nav_mark_restatement_pnl_usd: float = 0.0,
+    nav_basis_restatement_usd: float = 0.0,
 ) -> dict | None:
     """Additive daily-alpha decomposition into economically-meaningful sleeves
     that sum EXACTLY to the headline dollar-alpha for arbitrary rotation.
@@ -520,6 +524,16 @@ def compute_alpha_attribution(
         "contrib_usd": unattr_true, "contrib_bps": unattr_true / prior_nav * 1e4,
     })
 
+    for label, amount in (
+        ("Mark restatement", nav_mark_restatement_pnl_usd),
+        ("NAV basis restatement", nav_basis_restatement_usd),
+    ):
+        if amount:
+            components.append({  # pyright: ignore[reportUnknownMemberType] -- report components use legacy untyped dicts
+                "label": label, "kind": "reconciliation",
+                "contrib_usd": amount, "contrib_bps": amount / prior_nav * 1e4,
+            })
+
     summed = sum(c["contrib_usd"] for c in components)
     # ``residual`` is IDENTICALLY ZERO — it is not a check (I8188 class sweep).
     # Expanding the algebra, the rotation sleeve cancels against itself, the
@@ -534,9 +548,8 @@ def compute_alpha_attribution(
     # ``eod_reconcile``, which compares the broker NAV against an independently
     # rebuilt settled NAV.
     residual = dollar_alpha - summed
-    components_finite = all(
-        _is_finite(c.get("contrib_usd")) for c in components
-    )
+    typed_components = cast(list[dict[str, object]], components)
+    components_finite = all(_is_finite(c.get("contrib_usd")) for c in typed_components)
 
     return {
         "basis": "prior_nav",
@@ -638,6 +651,7 @@ def build_eod_report(
     """
     acct = account_snapshot or {}
     recon = nav_reconciliation or {}
+    restatement = cast(dict[str, float | None], recon)
     narratives = position_narratives or {}
 
     trades_today = _trades_today(conn, run_date)
@@ -652,6 +666,8 @@ def build_eod_report(
         trades_today=trades_today,
         pricing_timing_usd=recon.get("pricing_timing_usd", 0.0) or 0.0,
         pricing_timing_available=bool(recon.get("pricing_timing_available", False)),
+        nav_mark_restatement_pnl_usd=restatement.get("nav_mark_restatement_pnl_usd") or 0.0,
+        nav_basis_restatement_usd=restatement.get("nav_basis_restatement_usd") or 0.0,
     )
     contrib_by_ticker = {
         c["label"]: c
@@ -741,7 +757,7 @@ def build_eod_report(
         )
     ]
 
-    return {
+    report: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "run_date": run_date,
         "generated_at": generated_at,
@@ -761,6 +777,8 @@ def build_eod_report(
         },
         "nav_reconciliation": {
             "nav_change_usd": recon.get("nav_change_usd"),
+            "nav_mark_restatement_pnl_usd": restatement.get("nav_mark_restatement_pnl_usd"),
+            "nav_basis_restatement_usd": restatement.get("nav_basis_restatement_usd"),
             "position_pnl_usd": recon.get("position_pnl_usd"),
             "interest_usd": recon.get("interest_usd"),
             "dividend_usd": recon.get("dividend_usd"),
@@ -842,6 +860,8 @@ def build_eod_report(
         "roundtrip_stats": roundtrip_stats,
         "trailing_history": _trailing_history(conn),
     }
+    return report
+
 
 
 def write_eod_report(
