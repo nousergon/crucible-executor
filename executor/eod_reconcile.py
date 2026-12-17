@@ -1339,6 +1339,16 @@ def run(
     late). The audit pass itself calls ``run(..., run_audit=False)`` so the
     re-reconcile can't recurse.
     """
+    from typing import cast
+
+    from executor.eod_nav_link import (
+        NavRestatement,
+        eod_replacement_lines,
+        legacy_nav_link_repairs,
+        read_eod_twr_rows,
+        rederive_eod_nav_links,
+    )
+
     today_trading_day = now_dual().trading_day
     if run_date is None:
         run_date = today_trading_day
@@ -1495,6 +1505,18 @@ def run(
         )
 
     conn = init_db(db_path)
+
+    # Repair known stale links before a rerun can replace one of those rows.
+    # Keep the existing TWR ceiling even for the incident recovery.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        legacy_repairs = legacy_nav_link_repairs(conn)
+        if legacy_repairs:
+            for refusal in plan_twr_self_heal(read_eod_twr_rows(conn))["refused"]:
+                legacy_repairs.pop(refusal["date"], None)
+            repaired = rederive_eod_nav_links(conn, legacy_repairs, path="eod_reconcile.nav_link_repair")
+            if repaired:
+                logger.info("Repaired stale P&L NAV links for %s", ", ".join(sorted(repaired)))
 
     # Load EOD state from S3 snapshot keyed by run_date.
     #
@@ -2339,6 +2361,10 @@ def run(
     # corporate action, or similar — surface it loudly instead of burying it
     # in cash return.
     nav_reconciliation: dict = {}
+    nav_restatement, _ = eod_replacement_lines(
+        conn, cast(str, run_date), cast(float, nav),
+        mark_correction["correction_usd"] if mark_correction["applied"] else None,
+    )
     if prior_nav is not None:
         total_nav_change = nav - prior_nav
         total_day_usd = sum(p.get("daily_return_usd", 0) for p in positions.values())
@@ -2372,6 +2398,7 @@ def run(
         # once (alpha-engine-config-I8188, defect 3).
         unattributed_usd = (
             total_nav_change - total_day_usd - interest_usd + dividend_timing_usd
+            - nav_restatement.mark_usd - nav_restatement.basis_usd
         )
 
         # ── Pricing & timing reconciliation ──────────────────────────────────
@@ -2492,6 +2519,8 @@ def run(
 
         nav_reconciliation = {
             "nav_change_usd": total_nav_change,
+            "nav_mark_restatement_pnl_usd": nav_restatement.mark_usd or None,
+            "nav_basis_restatement_usd": nav_restatement.basis_usd or None,
             "position_pnl_usd": total_day_usd,
             "interest_usd": interest_usd,
             "dividend_usd": dividend_usd,
@@ -3056,7 +3085,7 @@ def run(
         data_warnings.append(breach["message"])
     integrity_breaches.extend(mark_breaches)
 
-    log_eod(conn, {
+    eod_row: dict[str, object] = {
         "date": run_date,
         "portfolio_nav": nav,
         "daily_return_pct": daily_return,
@@ -3111,7 +3140,8 @@ def run(
                 or mark_correction["unrepairable"])
             else None
         ),
-    })
+    }
+    log_eod(conn, eod_row, path="eod_reconcile.run")
 
     # ── Money ledger: the day's correction as one balanced journal entry ─────
     # Brian, 2026-10-22: the daily correction is a journal entry in a ledger
@@ -3162,21 +3192,14 @@ def run(
     # TWR_SELF_HEAL_MAX_CORRECTION_PCT is REFUSED and raises instead, because
     # at that size the disagreement is a different NAV series (an external
     # flow, a restated snapshot), not a stale derived value.
-    twr_rows = [
-        {"date": r[0], "portfolio_nav": r[1], "daily_return_pct": r[2]}
-        for r in conn.execute(
-            "SELECT date, portfolio_nav, daily_return_pct FROM eod_pnl "
-            "WHERE portfolio_nav IS NOT NULL ORDER BY date"
-        ).fetchall()
-    ]
-    heal_plan = plan_twr_self_heal(twr_rows)
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        twr_rows = read_eod_twr_rows(conn)
+        heal_plan = plan_twr_self_heal(twr_rows)
+        repairs = {correction["date"]: NavRestatement() for correction in heal_plan["corrections"]}
+        repaired_links = rederive_eod_nav_links(conn, repairs, path="eod_reconcile.twr_self_heal")
     for correction in heal_plan["corrections"]:
-        conn.execute(
-            "UPDATE eod_pnl SET daily_return_pct = ?, "
-            "daily_alpha_pct = CASE WHEN spy_return_pct IS NULL THEN NULL "
-            "ELSE ? - spy_return_pct END WHERE date = ?",
-            (correction["to_pct"], correction["to_pct"], correction["date"]),
-        )
         logger.warning(
             "TWR self-heal: %s daily_return_pct %+.6f%% -> %+.6f%% "
             "(%+.6fpp) — the stored value disagreed with the persisted NAV "
@@ -3190,15 +3213,8 @@ def run(
             f"{correction['from_pct']:+.4f}% -> {correction['to_pct']:+.4f}% "
             "(stored value disagreed with the persisted NAV series)."
         )
-    if heal_plan["corrections"]:
-        conn.commit()
-        twr_rows = [
-            {"date": r[0], "portfolio_nav": r[1], "daily_return_pct": r[2]}
-            for r in conn.execute(
-                "SELECT date, portfolio_nav, daily_return_pct FROM eod_pnl "
-                "WHERE portfolio_nav IS NOT NULL ORDER BY date"
-            ).fetchall()
-        ]
+    if repaired_links:
+        twr_rows = read_eod_twr_rows(conn)
     for refusal in heal_plan["refused"]:
         msg = (
             f"TWR self-heal REFUSED for {refusal['date']}: stored "
@@ -3232,10 +3248,9 @@ def run(
     # A different pair than the NAV-ratio check above: chain-linked
     # daily_return_pct against chain-linked nav_change_usd/prior_nav — the
     # pair return_chain_basis_gap publishes. MEASURED CAUSE: a day-set
-    # mismatch (nav_change_usd is NULL on sessions before PR490), not a stale
-    # row — see pnl_integrity's module docstring. No self-heal: the fix is
-    # coverage (excluding a row missing nav_change_usd from BOTH chains),
-    # already built into verify_nav_change_basis_closes.
+    # mismatch (nav_change_usd is NULL on sessions before PR490) is still
+    # handled by the gate. Restatement links are repaired above before the
+    # two persisted return series are compared.
     nc_rows = [
         {"date": r[0], "portfolio_nav": r[1], "daily_return_pct": r[2],
          "nav_change_usd": r[3]}
