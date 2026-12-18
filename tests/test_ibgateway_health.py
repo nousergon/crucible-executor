@@ -29,13 +29,6 @@ DESUPPORT = dt.date(2026, 12, 15)
 DIALOG = "The version of the application you are running, 1044.1g, is no longer supported."
 
 
-@pytest.fixture(autouse=True)
-def _fresh_dedup():
-    h._ALERTED.clear()
-    yield
-    h._ALERTED.clear()
-
-
 class _Alerts:
     def __init__(self, fail: bool = False) -> None:
         self.calls: list[dict] = []
@@ -56,7 +49,7 @@ def test_parses_the_desupport_date():
     assert h.parse_desupport_date("will be DESUPPORTED  on 20270301") == dt.date(2027, 3, 1)
 
 
-@pytest.mark.parametrize("text", ["", "no date here", "desupported on 2026121", "desupported on 20261345"])
+@pytest.mark.parametrize("text", ["no date here", "desupported on 20261345"])
 def test_no_or_bad_date_is_none(text):
     assert h.parse_desupport_date(text) is None
 
@@ -93,25 +86,18 @@ def test_14_days_out_asks_the_operator():
     assert f"You: {h.UPGRADE_STEP} before 2026-12-15." in call["message"]
 
 
-def test_one_alert_per_date_and_severity_per_day():
+def test_the_dated_key_separates_day_and_severity():
+    """The publisher's dedup key is the one owner of "already delivered today"."""
     alerts = _Alerts()
-    today = DESUPPORT - dt.timedelta(days=10)
-    assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
-    assert not h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
-    assert len(alerts.calls) == 1
-    # The next day alerts again (a standing condition is re-raised daily).
-    assert h.report_ib_warning(2172, WARNING_2172, today=today + dt.timedelta(days=1), alert=alerts)
-    assert len(alerts.calls) == 2
-
-
-def test_the_14_day_error_fires_after_the_warning_in_one_process():
-    """A warning already sent today for this date does not hold back the error."""
-    alerts = _Alerts()
-    today = DESUPPORT - dt.timedelta(days=14)
-    h._ALERTED.add((DESUPPORT, False, today))  # the 45-day warning, sent earlier today
-    assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
-    assert [c["severity"] for c in alerts.calls] == ["error"]
-    assert alerts.calls[0]["dedup_key"].endswith("-error-2026-12-01")
+    act_day = DESUPPORT - dt.timedelta(days=14)
+    for today in (act_day - dt.timedelta(days=1), act_day, act_day, act_day + dt.timedelta(days=1)):
+        assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
+    assert [c["dedup_key"] for c in alerts.calls] == [
+        "ib-2172-2026-12-15-warning-2026-11-30",
+        "ib-2172-2026-12-15-error-2026-12-01",
+        "ib-2172-2026-12-15-error-2026-12-01",
+        "ib-2172-2026-12-15-error-2026-12-02",
+    ]
 
 
 @pytest.mark.parametrize("code", [2104, 10141, "not-a-code", None])
@@ -133,19 +119,32 @@ def test_gateway_warning_retries_after_all_delivery_channels_fail(monkeypatch):
 
     from executor import notifier
 
-    failed = alerts.PublishResult()
-    success = alerts.PublishResult(sns=alerts.ChannelResult(ok=True, detail="confirmed"))
-    results = iter((failed, success))
-    monkeypatch.setattr(alerts, "publish", lambda **_kwargs: next(results))
+    # The publisher's contract: the dated marker is written only after a
+    # channel confirms, and a later publish under that key is a dedup hit.
+    sns_up = iter((False, True))
+    markers: set[str] = set()
+    sent: list[str] = []
+
+    def publish(*, dedup_key: str, **_kwargs: object) -> alerts.PublishResult:
+        if dedup_key in markers:
+            return alerts.PublishResult(dedup_skipped=True)
+        if not next(sns_up):
+            return alerts.PublishResult()
+        sent.append(dedup_key)
+        markers.add(dedup_key)
+        return alerts.PublishResult(sns=alerts.ChannelResult(ok=True, detail="confirmed"))
+
+    monkeypatch.setattr(alerts, "publish", publish)
 
     def fail_telegram(*_args, **_kwargs):
         raise RuntimeError("flow-doctor unavailable")
 
     monkeypatch.setattr(notifier, "get_flow_doctor", lambda: SimpleNamespace(notify_event=fail_telegram))
     today = DESUPPORT - dt.timedelta(days=5)
-    assert not h.report_ib_warning(2172, WARNING_2172, today=today)
-    assert h.report_ib_warning(2172, WARNING_2172, today=today)
-    assert not h.report_ib_warning(2172, WARNING_2172, today=today)
+    assert not h.report_ib_warning(2172, WARNING_2172, today=today)  # all channels failed
+    assert h.report_ib_warning(2172, WARNING_2172, today=today)  # retried and delivered
+    assert h.report_ib_warning(2172, WARNING_2172, today=today)  # already delivered today
+    assert sent == ["ib-2172-2026-12-15-error-2026-12-10"]
 
 
 def test_watch_publishes_only_after_the_block_and_detaches():

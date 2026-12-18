@@ -58,13 +58,12 @@ UPGRADE_STEP = "install IBKR's current standalone IB Gateway build on the trader
 RETIRED_BUILD_ACTION = f"IB retired this gateway build: {UPGRADE_STEP}"
 HUMAN_ACTION_RETIRED_BUILD = f"HUMAN ACTION: {RETIRED_BUILD_ACTION}"
 
-#: The alert's dedup window: one alert per (date, severity) per day, across
-#: processes (the marker lives in alerts.publish's S3 dedup store).
+#: The alert's dedup window. The publisher's dated key (date, severity, UTC
+#: day) is the only owner of "already delivered today": ``alerts.publish``
+#: writes its S3 marker only after a channel confirms delivery, so an
+#: undelivered alert is retried on the next connect and a delivered one is
+#: not repeated, in this process or any other.
 DEDUP_WINDOW_MIN = 24 * 60
-
-#: (desupport date, act, UTC day) already alerted on by this process. Keyed on
-#: ``act`` too, so the 14-day error still fires after the 45-day warning.
-_ALERTED: set[tuple[dt.date, bool, dt.date]] = set()
 
 Alert = Callable[..., bool]
 
@@ -102,7 +101,10 @@ def report_ib_warning(
     today: dt.date | None = None,
     alert: Alert | None = None,
 ) -> bool:
-    """Alert on IB warning 2172 when the desupport date is near. True if it alerted.
+    """Alert on IB warning 2172 when the desupport date is near.
+
+    True when delivery is confirmed, by this publish or by an earlier one
+    today under the same dated key (the publisher's dedup hit).
 
     Called by :func:`desupport_watch` after the connect returns, never from
     inside an ``errorEvent`` callback. It never raises.
@@ -127,8 +129,6 @@ def report_ib_warning(
             text[:200],
         )
         act = days <= DESUPPORT_ACT_DAYS
-        if (when, act, today) in _ALERTED:
-            return False
         body = (
             f"IB Gateway build desupported on {when.isoformat()} ({days} day(s) away)\n"
             f"IB warning 2172: {text[:300]}\n"
@@ -141,17 +141,13 @@ def report_ib_warning(
             )
         )
         severity = "error" if act else "warning"
-        delivered = (alert or _default_alert)(
+        return (alert or _default_alert)(
             body,
             severity=severity,
             source="ibgateway_desupport",
             dedup_key=f"ib-2172-{when.isoformat()}-{severity}-{today.isoformat()}",
             dedup_window_min=DEDUP_WINDOW_MIN,
         )
-        if not delivered:
-            return False
-        _ALERTED.add((when, act, today))
-        return True
     except Exception as exc:  # noqa: BLE001 -- an errorEvent handler must never raise
         logger.warning("IB warning 2172 check failed: %s: %s", type(exc).__name__, exc)
         return False
