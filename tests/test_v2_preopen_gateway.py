@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import configparser
 import datetime as dt
 import logging
+import shutil
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,13 +15,22 @@ import pytest
 
 from executor import ibgateway_health, notifier
 from executor import v2_preopen_gateway as g
-from executor.session_schedule import NEW_YORK, read_schedule
+from executor.session_schedule import NEW_YORK, Schedule, read_boot_grace, read_schedule, run_systemd
 
 DAY = dt.date(2026, 12, 17)
 
 
 def _at(minute: int) -> dt.datetime:
     return dt.datetime.combine(DAY, dt.time(9, minute), NEW_YORK)
+
+
+@pytest.fixture(autouse=True)
+def _effective_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    def schedule(day: dt.date, _: g.Runner) -> Schedule:
+        return Schedule(*(dt.datetime.combine(day, dt.time(9, m), NEW_YORK) for m in (30, 0, 30, 35)))
+
+    monkeypatch.setattr(g, "read_schedule", schedule)
+    monkeypatch.setattr(g, "read_boot_grace", lambda _: dt.timedelta(minutes=10))
 
 
 @pytest.mark.parametrize(
@@ -35,7 +46,7 @@ def _at(minute: int) -> dt.datetime:
 def test_decide(
     observed: int, boot: int | None, port_open: bool, last_tick: bool, decision: str,
 ) -> None:
-    assert g.decide(_at(observed), None if boot is None else _at(boot), port_open, last_tick) == decision
+    assert g.decide(_at(observed), None if boot is None else _at(boot), port_open, last_tick, dt.timedelta(minutes=10)) == decision
 
 
 def _box(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -84,7 +95,7 @@ def test_a_timer_activated_after_the_last_preopen_tick_pages_at_the_open() -> No
             return subprocess.CompletedProcess(list(argv), 0, f"KernelTimestamp=@{int(_at(26).timestamp())}\n", "")
         return _box(argv)
 
-    assert g.decide(_at(30), _at(26), port_open=False, last_tick=False) == "wait"  # grace alone would hold it
+    assert g.decide(_at(30), _at(26), port_open=False, last_tick=False, boot_grace=dt.timedelta(minutes=10)) == "wait"  # grace alone would hold it
     send = Mock(return_value=True)
     result = g.check(now=lambda: _at(30), wait=lambda _: (False, 60.0), run=booted_at_0926, alert=send)
     assert result.outcome == "alerted"
@@ -167,7 +178,7 @@ def test_main_takes_no_arguments() -> None:
 @pytest.mark.parametrize(
     ("now", "port_open", "expected"),
     [
-        (_at(33), False, "outside_window"),
+        (_at(30), False, "outside_window"),
         (_at(42), False, "alerted"),
         (_at(42), True, "open"),
         (_at(42).replace(hour=16), False, "outside_window"),
@@ -191,12 +202,75 @@ def test_the_boot_timer_checks_once_after_the_open_on_a_live_session_day(
         send.assert_not_called()
 
 
-def test_calendar_changes_drive_the_open_and_watchdog_interval(tmp_path: Path) -> None:
-    (tmp_path / "alpha-engine-trader-session.timer").write_text(
-        "[Timer]\nOnCalendar=Mon..Fri *-*-* 09:42:00 America/New_York\n"
-    )
-    (tmp_path / "alpha-engine-v2-session-watchdog.timer").write_text(
-        "[Timer]\nOnCalendar=Mon..Fri *-*-* 08..15:07/3:00 America/New_York\n"
-        "OnCalendar=Mon..Fri *-*-* 16:05:00 America/New_York\n"
-    )
-    assert read_schedule(tmp_path) == (dt.time(9, 42), dt.time(8, 7), dt.timedelta(minutes=3))
+@pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="needs systemd calendar evaluation")
+def test_effective_timer_overrides_drive_the_open_and_watchdog_ticks() -> None:
+    installed = {
+        "alpha-engine-trader-session.timer": ["Mon..Fri *-*-* 09:42 America/New_York"],
+        "alpha-engine-v2-session-watchdog.timer": [
+            "Mon..Fri *-*-* 08..15:07/3:00 America/New_York",
+            "Mon..Fri *-*-* 16:05:00 America/New_York",
+        ],
+    }
+
+    def systemd(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] != "systemctl":
+            return run_systemd(argv)
+        assert "--property=TimersCalendar" in argv
+        output = " ".join(f"{{ OnCalendar={calendar} ; next_elapse= }} " for calendar in installed[argv[-1]])
+        return subprocess.CompletedProcess(list(argv), 0, output, "")
+
+    schedule = read_schedule(DAY, systemd)
+    assert schedule == Schedule(_at(42), _at(7).replace(hour=8), _at(43), _at(46))
+
+
+@pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="needs systemd timespan evaluation")
+@pytest.mark.parametrize(
+    ("boot", "immediate"),
+    [
+        (_at(55).replace(hour=15), True),
+        (_at(59).replace(hour=15), True),
+        (_at(0).replace(hour=13), False),
+        (dt.datetime(2026, 11, 27, 12, 55, tzinfo=NEW_YORK), True),
+    ],
+)
+def test_boot_activations_get_one_check_before_the_close(
+    monkeypatch: pytest.MonkeyPatch, boot: dt.datetime, immediate: bool,
+) -> None:
+    units = Path(__file__).resolve().parents[1] / "infrastructure" / "systemd"
+    timer = configparser.ConfigParser()
+    timer.read(units / "alpha-engine-v2-preopen-gateway.timer")
+    service = configparser.ConfigParser(interpolation=None, strict=False)
+    service.read(units / "alpha-engine-v2-preopen-gateway@.service")
+    instance = timer["Timer"]["Unit"].split("@")[1].removesuffix(".service")
+    args = service["Service"]["ExecStart"].split("executor.v2_preopen_gateway ")[1]
+    args = args.replace("%i", instance).split()
+
+    def systemd(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "systemd-analyze":
+            return run_systemd(argv)
+        if "--property=TimersMonotonic" in argv:
+            on_boot = timer["Timer"]["OnBootSec"]
+            return subprocess.CompletedProcess(list(argv), 0, f"{{ OnBootUSec={on_boot} ; next_elapse= }}", "")
+        if "--property=KernelTimestamp" in argv:
+            return subprocess.CompletedProcess(list(argv), 0, f"KernelTimestamp=@{int(boot.timestamp())}", "")
+        return _box(argv)
+
+    grace = read_boot_grace(systemd)
+    initial = run_systemd(["systemd-analyze", "timespan", timer["Timer"]["OnStartupSec"]])
+    start_delay = dt.timedelta(microseconds=int(initial.stdout.split("us:")[1].split()[0]))
+    send = Mock(return_value=True)
+    probe = Mock(return_value=(False, 0.0))
+    check = g.check
+    current = boot
+
+    def activated_check(*, boot_catchup: bool) -> g.Result:
+        return check(boot_catchup=boot_catchup, now=lambda: current, wait=probe, alert=send, run=systemd)
+
+    monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
+    monkeypatch.setattr(g, "check", activated_check)
+    for delay in sorted((start_delay, grace)):
+        current = boot + delay
+        assert g.main(args) == 0
+        assert probe.call_count == (1 if delay == grace or immediate else 0)
+    send.assert_called_once()
+    probe.assert_called_once()

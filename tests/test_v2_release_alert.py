@@ -25,6 +25,11 @@ def _at(hour: int, minute: int, day: dt.date = TODAY) -> dt.datetime:
     return dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=NY).astimezone(dt.UTC)
 
 
+@pytest.fixture(autouse=True)
+def _installed_session_timer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(r, "session_open", lambda day: _at(9, 30, day))
+
+
 def _iso(moment: dt.datetime) -> str:
     return moment.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 

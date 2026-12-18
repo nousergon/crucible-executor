@@ -545,14 +545,10 @@ def test_the_watchdog_is_an_ec2_user_oneshot_on_its_own_timer() -> None:
 
 def test_the_watchdog_fires_every_five_minutes_in_market_hours_and_at_the_hard_stop() -> None:
     from executor import v2_session_watchdog as w
-    from executor.session_schedule import NEW_YORK, SESSION_OPEN, WATCHDOG_INTERVAL, WATCHDOG_START
-
-    calendars = _calendars(WATCHDOG)
-    assert calendars == [
-        f"Mon..Fri *-*-* {WATCHDOG_START:%H}..15:{WATCHDOG_START:%M}/{WATCHDOG_INTERVAL.seconds // 60}:00 {NEW_YORK}",
-        f"Mon..Fri *-*-* 16:05:00 {NEW_YORK}",
+    assert _calendars(WATCHDOG) == [
+        "Mon..Fri *-*-* 09..15:00/5:00 America/New_York",
+        "Mon..Fri *-*-* 16:05:00 America/New_York",
     ]
-    assert _calendars(SESSION) == [f"Mon..Fri *-*-* {SESSION_OPEN:%H:%M}:00 {NEW_YORK}"]
     assert (w.HARD_STOP_AT.hour, w.HARD_STOP_AT.minute) == (16, 5)
     # The 16:05 pass ends before the 16:10 pin smoke needs the client id.
     assert w.HARD_STOP_UNTIL.hour * 60 + w.HARD_STOP_UNTIL.minute < _start_minutes(SMOKE)
@@ -601,7 +597,7 @@ def test_watchdog_timer_starts_an_independent_preopen_gateway_service() -> None:
     unit = _unit(SYSTEMD / f"{name}@.service")
     boot = _unit(SYSTEMD / f"{name}.timer")
     assert boot["Timer"]["Unit"] == f"{name}@boot.service"
-    assert boot["Timer"]["OnBootSec"] == "10min"
+    assert "OnStartupSec" in boot["Timer"] and "OnBootSec" in boot["Timer"]
     assert boot["Install"]["WantedBy"] == "timers.target"
     assert _unit(SYSTEMD / f"{WATCHDOG}.timer")["Timer"]["Unit"] == f"{WATCHDOG}.service"
     assert f"{name}@tick.service" in watchdog["Unit"]["Wants"].split()

@@ -1,8 +1,8 @@
 """Page on a closed paper API port before the open or after a same-day late boot.
 
-The watchdog starts this check through the tick at the session open. A boot
-timer checks once if the regular check window has passed and the trading
-session is still open. Both use the same dated key.
+The watchdog starts this check through the tick at the session open. After
+that tick, a boot timer checks during the open session, shortening the
+gateway startup grace when it would otherwise put the check past the close. Both use the same dated key.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import logging
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import partial
 from typing import Literal
@@ -21,7 +21,7 @@ from krepis.trading_calendar import is_trading_day, session_close_et
 
 from executor.ibgateway_health import GENERIC_GATEWAY_ACTION, gateway_human_action
 from executor.ibkr import gateway_port_listening
-from executor.session_schedule import NEW_YORK, SESSION_OPEN, WATCHDOG_INTERVAL, WATCHDOG_START
+from executor.session_schedule import NEW_YORK, read_boot_grace, read_schedule, run_systemd
 from executor.v2_market_alert import GATEWAY_UNIT, PAPER_PORT, Runner, booted_at, unit_state
 
 logger = logging.getLogger(__name__)
@@ -32,10 +32,6 @@ HOST = "127.0.0.1"
 WAIT = dt.timedelta(seconds=60)
 POLL = dt.timedelta(seconds=2)
 CONNECT_TIMEOUT_S = 1.0
-#: A box this young may still be starting the gateway (boot-pull, Xvfb, IBC
-#: login); the box normally boots at about 08:15, 45 minutes before 09:00.
-BOOT_GRACE = dt.timedelta(minutes=10)
-#: Pause before the final tick's one delivery retry.
 RETRY_PAUSE = dt.timedelta(seconds=5)
 #: One page per day: the publisher's dedup window for the dated key.
 DEDUP_WINDOW_MIN = 24 * 60
@@ -92,47 +88,30 @@ def _at(day: dt.date, time_of_day: dt.time) -> dt.datetime:
     return dt.datetime.combine(day, time_of_day, NEW_YORK)
 
 
-def in_window(now: dt.datetime, *, boot_catchup: bool = False) -> bool:
-    """The regular window and the boot-only window are disjoint."""
-    local = now.astimezone(NEW_YORK)
-    day = local.date()
-    if not is_trading_day(day):
-        return False
-    end = _at(day, SESSION_OPEN) + WATCHDOG_INTERVAL
-    if boot_catchup:
-        return end <= local < _at(day, session_close_et(day))
-    return _at(day, WATCHDOG_START) <= local < end
-
-
-def is_final_tick(now: dt.datetime) -> bool:
-    """The tick at the open: no later tick can page or retry before the session."""
-    local = now.astimezone(NEW_YORK)
-    return local >= _at(local.date(), SESSION_OPEN)
-
-
 def decide(
     now_after_probe: dt.datetime,
     boot_time: dt.datetime | None,
     port_open: bool,
     last_tick: bool,
+    boot_grace: dt.timedelta,
 ) -> Literal["page", "wait", "ok"]:
     """Decide using the time at which the probe actually finished."""
     if port_open:
         return "ok"
-    if not last_tick and boot_time is not None and now_after_probe - boot_time < BOOT_GRACE:
+    if not last_tick and boot_time is not None and now_after_probe - boot_time < boot_grace:
         return "wait"
     return "page"
 
 
 def alert_message(
-    day: str, *, at: str, waited_s: float, gateway_unit: str, boot_catchup: bool,
+    day: str, *, at: str, waited_s: float, gateway_unit: str, boot_catchup: bool, opening: dt.datetime,
 ) -> str:
     action = gateway_human_action(GENERIC_GATEWAY_ACTION)
     timing = "after a late boot" if boot_catchup else "before the open"
     impact = (
         "The running session or its watchdog may need to reconnect."
         if boot_catchup
-        else f"The {SESSION_OPEN:%H:%M} v2 trader session will fail if this port stays closed."
+        else f"The {opening.astimezone(NEW_YORK):%H:%M} v2 trader session will fail if this port stays closed."
     )
     return (
         f"*IB Gateway API port closed {timing} — {day}*\n"
@@ -149,10 +128,6 @@ def _publish(message: str, dedup_key: str) -> bool:
     return publish_ops_alert(
         message, severity="error", source=SOURCE, dedup_key=dedup_key, dedup_window_min=DEDUP_WINDOW_MIN,
     )
-
-
-def _systemctl(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(argv), capture_output=True, text=True, timeout=3, check=False)
 
 
 _now_utc = partial(dt.datetime.now, dt.UTC)
@@ -173,25 +148,50 @@ def check(
     now: Callable[[], dt.datetime] = _now_utc,
     probe: Probe = _gateway_probe,
     alert: Alert = _publish,
-    run: Runner = _systemctl,
+    run: Runner = run_systemd,
     wait: Callable[[Probe], tuple[bool, float]] = wait_for_port,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Result:
     """Check on a watchdog tick or once after a late boot."""
     start = now().astimezone(NEW_YORK)
-    day = start.date().isoformat()
-    if not in_window(start, boot_catchup=boot_catchup):
+    local_day = start.date()
+    day = local_day.isoformat()
+    if not is_trading_day(local_day):
         return Result("outside_window", day)
-    last_tick = is_final_tick(start)
+    close = _at(local_day, session_close_et(local_day))
+    if start >= close:
+        return Result("outside_window", day)
+
+    schedule = read_schedule(local_day, run)
+    if schedule.session_open.astimezone(NEW_YORK).date() != local_day:
+        return Result("outside_window", day)
+    if boot_catchup:
+        if start <= schedule.final_tick:
+            return Result("outside_window", day)
+    elif not schedule.first_tick <= start < schedule.next_tick:
+        return Result("outside_window", day)
+
+    last_tick = boot_catchup or start >= schedule.final_tick
+    booted = None
+    grace = dt.timedelta()
+    if boot_catchup:
+        # The early activation covers boots whose normal grace would expire
+        # at or after the close. Otherwise the OnBootSec activation owns it.
+        booted = booted_at(run)
+        grace = read_boot_grace(run)
+        if booted is not None and start < booted + grace < close:
+            return Result("booting", day)
+
     is_open, waited = wait(probe)
     observed_at = now().astimezone(NEW_YORK)
-    booted = None
     if not is_open and not last_tick:
         try:
             booted = booted_at(run)
         except (OSError, subprocess.TimeoutExpired):
             logger.debug("Unable to read systemd boot time", exc_info=True)
-    decision = decide(observed_at, booted, is_open, last_tick)
+        if booted is not None:
+            grace = read_boot_grace(run)
+    decision = decide(observed_at, booted, is_open, last_tick, grace)
     if decision == "ok":
         return Result("open", day, waited_s=round(waited, 1))
     if decision == "wait":
@@ -204,7 +204,7 @@ def check(
         gateway = "unknown"
     text = alert_message(
         day, at=f"{observed_at:%H:%M}", waited_s=waited, gateway_unit=gateway,
-        boot_catchup=boot_catchup,
+        boot_catchup=boot_catchup, opening=schedule.session_open,
     )
     key = f"preopen-gateway-port-closed-{day}"
     delivered, detail = _send(alert, text, key)
