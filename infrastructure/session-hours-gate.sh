@@ -16,10 +16,9 @@
 #
 # DEFAULT MODE: exit 0 when now is Monday-Friday, 09:25 <= time < 16:00
 # America/New_York; otherwise exit 1. systemd reads exit 1-254 from an
-# ExecCondition= as "condition failed": it runs no ExecStartPre= and no
-# ExecStart=, records Result=exec-condition, and the unit ends INACTIVE, not
-# failed -- so no OnFailure= page. NYSE holidays are NOT checked here: the
-# trader skips them itself, and this gate stays a pure clock.
+# ExecCondition= as "condition failed": it runs no ExecStart=, records
+# Result=exec-condition and ends inactive with no OnFailure= page. The trader
+# handles NYSE holidays.
 #
 # SESSION-RAN MODE: the session's OnSuccess= still fires on such a skip
 # (systemd 252 unit_notify starts OnSuccess= on any activating->inactive

@@ -10,6 +10,7 @@ Description=Daily v2 trader pre-open warm-up (alpha-engine-config-I15808)
 # Persistent=false: a catch-up at a late boot could still be building when the
 # session starts; the session then simply builds as it always has.
 OnCalendar=Mon..Fri *-*-* 09:00:00 America/New_York
+AccuracySec=1s
 Persistent=false
 Unit=alpha-engine-trader-warmup.service
 

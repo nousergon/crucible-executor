@@ -109,8 +109,8 @@ def _auto_fix(unit: str) -> str:
         )
     if unit == WARMUP_UNIT:
         return (
-            "none. The 09:30 session runs this same provisioning and venv build, so it fails "
-            "the same way at the open unless the cause is fixed before then."
+            "The 09:30 ET session retries provisioning and the pinned venv build. Check the journal below "
+            "for the failed step and verify that the 09:30 ET session writes its run record and order book."
         )
     return "none. The trader timers do not catch up (Persistent=false), so this run is not retried today."
 
