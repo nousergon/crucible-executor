@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -60,12 +61,17 @@ def test_check_uses_post_probe_time_when_boot_grace_expires(tmp_path: Path, monk
 
 
 @pytest.mark.parametrize(
-    ("sns_ok", "telegram_ok", "dedup_skipped", "confirmed"),
-    [(False, False, False, False), (True, False, False, True),
-     (False, True, False, True), (False, False, True, True)],
+    ("day", "sns_ok", "telegram_ok", "dedup_skipped", "confirmed"),
+    [
+        (DAY, False, False, False, False),
+        (DAY, True, False, False, True),
+        (DAY, False, False, True, True),
+        (DAY + dt.timedelta(days=1), False, True, False, True),
+    ],
 )
 def test_dated_publisher_uses_only_confirmed_delivery(
-    monkeypatch: pytest.MonkeyPatch, sns_ok: bool, telegram_ok: bool, dedup_skipped: bool, confirmed: bool,
+    monkeypatch: pytest.MonkeyPatch, day: dt.date, sns_ok: bool, telegram_ok: bool,
+    dedup_skipped: bool, confirmed: bool,
 ) -> None:
     adapter = Mock(return_value=alerts.PublishResult(
         sns=alerts.ChannelResult(ok=sns_ok),
@@ -73,15 +79,23 @@ def test_dated_publisher_uses_only_confirmed_delivery(
         dedup_skipped=dedup_skipped,
     ))
     monkeypatch.setattr(alerts, "publish", adapter)
-    result = g.check(now=lambda: _at(25), wait=lambda _: (False, 60.0), run=_box)
+    result = g.check(
+        now=lambda: dt.datetime.combine(day, dt.time(9, 25), NEW_YORK),
+        wait=lambda _: (False, 60.0), run=_box,
+    )
     assert result.outcome == ("alerted" if confirmed else "alert_failed")
-    assert adapter.call_args.kwargs["dedup_key"] == f"preopen-gateway-port-closed-{DAY}"
+    assert adapter.call_args.kwargs["dedup_key"] == f"preopen-gateway-port-closed-{day}"
 
 
-def test_cutoff_and_exchange_holidays_do_not_probe() -> None:
-    for now in (_at(30), _at(0).replace(day=25)):
-        wait = Mock(side_effect=AssertionError("outside-window tick probed"))
-        assert g.check(now=lambda now=now: now, wait=wait).outcome == "outside_window"
+def test_an_open_port_does_not_read_systemd_or_publish() -> None:
+    unused = Mock(side_effect=AssertionError("open port attempted diagnosis or delivery"))
+    assert g.check(now=lambda: _at(25), probe=lambda: True, run=unused, alert=unused).outcome == "open"
+
+
+@pytest.mark.parametrize("now", [_at(0) - dt.timedelta(minutes=1), _at(30), _at(0).replace(day=25)])
+def test_outside_the_nyse_window_does_not_probe(now: dt.datetime) -> None:
+    wait = Mock(side_effect=AssertionError("outside-window tick probed"))
+    assert g.check(now=lambda: now, wait=wait).outcome == "outside_window"
 
 
 class _ProbeClock:
@@ -106,11 +120,19 @@ def test_probe_stops_on_success_or_its_deadline(opens: bool) -> None:
     assert result == (opens, 4 if opens else g.WAIT.total_seconds())
 
 
-def test_undelivered_page_logs_and_exits_failed(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(g, "check", lambda: g.Result("alert_failed", DAY.isoformat()))
-    assert g.main([]) == 1
+@pytest.mark.parametrize(
+    ("outcome", "status", "log_level"),
+    [("alert_failed", 1, logging.ERROR), ("alerted", 0, logging.WARNING)],
+)
+def test_page_logs_one_result_and_exits_failed_only_when_unconfirmed(
+    outcome: g.Outcome, status: int, log_level: int,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(g, "check", lambda: g.Result(outcome, DAY.isoformat()))
+    assert g.main([]) == status
     assert len(caplog.records) == 1
-    assert caplog.records[0].__dict__["ctx"]["outcome"] == "alert_failed"
+    assert caplog.records[0].levelno == log_level
+    assert caplog.records[0].__dict__["ctx"]["outcome"] == outcome
 
 
 def test_main_takes_no_arguments() -> None:
