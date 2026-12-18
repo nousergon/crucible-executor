@@ -775,10 +775,19 @@ def test_apply_writes_the_nav_the_original_and_the_chain():
     assert _json.loads(payload)["basis"] == B.MARK_BASIS_RECONSTRUCTED
     assert ret == pytest.approx((_NAV_1_NEW - _NAV_0) / _NAV_0 * 100.0)
     assert alpha == pytest.approx(ret - 0.1)
-    nxt = conn.execute(
-        "SELECT daily_return_pct FROM eod_pnl WHERE date='2026-08-05'"
-    ).fetchone()[0]
+    nxt, nav_change, mark_pnl, history = conn.execute(
+        "SELECT daily_return_pct, nav_change_usd, nav_mark_restatement_pnl_usd, "
+        "nav_link_restatement_history_json FROM eod_pnl WHERE date='2026-08-05'"
+    ).fetchone()
     assert nxt == pytest.approx((_NAV_2 - _NAV_1_NEW) / _NAV_1_NEW * 100.0)
+    assert nav_change == pytest.approx(_NAV_2 - _NAV_1_NEW)
+    assert mark_pnl == pytest.approx(-_CORRECTION)
+    assert json.loads(history)[0]["daily_return_pct"] == pytest.approx((_NAV_2 - _NAV_1) / _NAV_1 * 100.0)
+    changes = conn.total_changes
+    assert B.apply_historical_mark_restatement(conn, plan) == {
+        "nav_rows_written": 0, "chain_rows_written": 0,
+    }
+    assert conn.total_changes == changes
 
 
 def test_apply_is_idempotent():

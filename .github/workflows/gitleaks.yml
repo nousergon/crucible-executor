@@ -19,5 +19,5 @@ permissions:
 
 jobs:
   gitleaks:
-    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@6ba98ef933b8f5d70b538a0312f51ddbf050721c  # main — retry the gitleaks download (alpha-engine-config-I7083/I7069)
+    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@518e80e4803006da57fd38f7810cea5b9a810de1  # main — retry the gitleaks download (alpha-engine-config-I7083/I7069)
     secrets: inherit
