@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fnmatch
+import json
 import logging
 import os
 import re
@@ -45,6 +46,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 from zoneinfo import ZoneInfo
+
+from krepis.trading_calendar import is_trading_day, next_trading_day
+
+from executor.trader_unit_failed import WARMUP_UNIT
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +69,7 @@ UNIT_PATTERNS = (
     "alpha-engine-trader-reconcile.service",
     "alpha-engine-trader-pin-smoke.service",
     "alpha-engine-trader-shadow-books.service",
+    WARMUP_UNIT,
     "alpha-engine-trader-failed@*.service",
     "alpha-engine-v2-*.service",
     "boot-pull.service",
@@ -204,6 +210,33 @@ def _default_config() -> Mapping[str, object]:
     return cast(Mapping[str, object], config_loader.load_config())  # pyright: ignore[reportUnknownMemberType]
 
 
+WARMUP_DUE = dt.time.fromisoformat(
+    (Path(__file__).resolve().parents[1] / "infrastructure" / "trader-warmup-deadline")
+    .read_text(encoding="ascii")
+    .strip()
+)
+WARMUP_REPORT = "trader-warmup.latest.json"
+_WARMUP_COMPLETE = b": trader-warmup status=complete"
+
+
+def _warmup_report(now: dt.datetime, completed: bool) -> bytes:
+    local = now.astimezone(NEW_YORK)
+    next_due = dt.datetime.combine(next_trading_day(local.date()), WARMUP_DUE, tzinfo=NEW_YORK)
+    return json.dumps(
+        {
+            "status": "ok" if completed else "error",
+            "ran_at": now.isoformat(),
+            "cadence_minutes": (next_due - local).total_seconds() / 60,
+            "summary": (
+                "Pinned build and import check completed."
+                if completed
+                else f"No warm-up completion by {WARMUP_DUE:%H:%M} ET. Check the timer and service journal. "
+                "The 09:30 ET session retries provisioning and the pinned build."
+            ),
+        }
+    ).encode()
+
+
 def ship(
     *,
     client: PutClient,
@@ -217,18 +250,29 @@ def ship(
     base = f"{target.prefix}/trading/{date}" if target.prefix else f"trading/{date}"
     sources: list[tuple[str, Callable[[], bytes]]] = []
     warnings: list[str] = []
+    warmup_readable = True
+    warmup_completed = False
     try:
         for unit in units_to_ship(run):
             sources.append((f"{unit}.log", lambda unit=unit: journal(unit, since, run)))
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"unit list: {exc}")
+        warmup_readable = False
     if boot_pull_log.exists():
         sources.append(("boot-pull.log", lambda: read_file_tail(boot_pull_log)))
 
     written = 0
     for name, read in sources:
         try:
-            data = tail_bytes(read())
+            try:
+                raw = read()
+            except Exception:  # noqa: BLE001 - distinguish observation failure from missing completion
+                if name == f"{WARMUP_UNIT}.log":
+                    warmup_readable = False
+                raise
+            if name == f"{WARMUP_UNIT}.log":
+                warmup_completed = any(line.endswith(_WARMUP_COMPLETE) for line in raw.splitlines())
+            data = tail_bytes(raw)
             if not data.strip() or data.strip() == b"-- No entries --":
                 continue
             body = redact(data.decode("utf-8", errors="replace")).encode("utf-8")
@@ -238,6 +282,17 @@ def ship(
             written += 1
         except Exception as exc:  # noqa: BLE001 - one log failing never stops the others
             warnings.append(f"{name}: {type(exc).__name__}: {str(exc)[:200]}")
+    local = now.astimezone(NEW_YORK)
+    if warmup_readable and local.time() >= WARMUP_DUE and is_trading_day(local.date()):
+        try:
+            client.put_object(
+                Bucket=target.bucket,
+                Key=f"{base.rsplit('/', 1)[0]}/{WARMUP_REPORT}",
+                Body=_warmup_report(now, warmup_completed),
+                ContentType="application/json",
+            )
+        except Exception as exc:  # noqa: BLE001 - same best-effort delivery as the logs
+            warnings.append(f"{WARMUP_REPORT}: {type(exc).__name__}: {str(exc)[:200]}")
     return written, warnings
 
 
