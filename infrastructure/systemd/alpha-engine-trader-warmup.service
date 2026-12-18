@@ -1,0 +1,29 @@
+[Unit]
+Description=v2 trader pre-open warm-up (alpha-engine-config-I15808) — builds the 09:30 session's pinned venv at 09:00 and imports the session in it; never connects to the broker
+After=network-online.target
+Wants=network-online.target
+# Brian 2026-12-17: the order book keeps being built at the 09:30 open, so the
+# session's own start-up must not be where a broken build first shows. This
+# unit runs the session's exact start-up minus the trading: the same
+# provisioning (checkout sync, locked environment) and the same
+# trader_pinned.sh venv build from trader/release_pin, then
+# crucible_trader.session_warmup, which only imports the session's modules and
+# the broker SDK. It places no order, opens no gateway connection, reads no
+# account and writes nothing to the store. A build that fails fails this unit
+# at about 09:00 and pages through alpha-engine-trader-failed@, half an hour
+# before the open. The 09:30 session still builds its own fresh venv; it reuses
+# the provisioned checkout and uv's package cache this run filled.
+OnFailure=alpha-engine-trader-failed@%n.service
+
+[Service]
+Type=oneshot
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+EnvironmentFile=/home/ec2-user/alpha-engine-config/crucible-trader/trader.env
+ExecStartPre=/usr/bin/env bash /home/ec2-user/alpha-engine/infrastructure/trader-provision.sh
+ExecStart=/usr/bin/env bash /home/ec2-user/crucible-trader/scripts/trader_pinned.sh session_warmup
+# Ends by 09:25 at worst, before the 09:30 session's own provisioning, which
+# would otherwise wait on the provision lock this run holds.
+TimeoutStartSec=25min
+StandardOutput=journal
+StandardError=journal

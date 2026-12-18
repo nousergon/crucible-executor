@@ -56,6 +56,9 @@ UNIT_RE = re.compile(
     r"alpha-engine-(?:trader-[a-z0-9-]+|v2-(?:trade|market-open|market-close)-alert|v2-day-end|v2-session-watchdog)\.service"
 )
 SESSION_UNIT = "alpha-engine-trader-session.service"
+#: The 09:00 pre-open warm-up (alpha-engine-config-I15808): the session's own
+#: provisioning and pinned venv build, run half an hour before the session.
+WARMUP_UNIT = "alpha-engine-trader-warmup.service"
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _STATE_PROPERTIES = ("ActiveState", "Result", "ExecMainStatus", "ExecMainExitTimestamp")
@@ -103,6 +106,11 @@ def _auto_fix(unit: str) -> str:
             "the session watchdog restarts the session within 5 minutes, from 09:45 ET to "
             "10 minutes before the close, at most twice a day (never one an operator stopped, "
             "never under the kill switch); each restart sends its own notice."
+        )
+    if unit == WARMUP_UNIT:
+        return (
+            "none. The 09:30 session runs this same provisioning and venv build, so it fails "
+            "the same way at the open unless the cause is fixed before then."
         )
     return "none. The trader timers do not catch up (Persistent=false), so this run is not retried today."
 

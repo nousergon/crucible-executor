@@ -55,6 +55,13 @@ TRADER_UNITS = {
         "Mon..Fri *-*-* 16:10:00 America/New_York",
         "false",
     ),
+    # alpha-engine-config-I15808: the session's provisioning and venv build,
+    # at 09:00, so a broken build pages before the open.
+    "alpha-engine-trader-warmup": (
+        "scripts/trader_pinned.sh session_warmup",
+        "Mon..Fri *-*-* 09:00:00 America/New_York",
+        "false",
+    ),
 }
 
 #: The units that connect to IB Gateway with the trader's ONE client id
@@ -127,6 +134,26 @@ def test_the_timer_fires_in_new_york_time_inside_the_boxs_up_window(stem: str) -
     # Box up ~08:15, stopped by the v1 postclose pipeline 17:10-17:50 New
     # York time (CloudTrail 2026-09-11 to -24).
     assert (8, 30) <= (hour, minute) <= (16, 50)
+
+
+def test_the_warmup_runs_the_sessions_build_before_the_open_and_never_trades() -> None:
+    """alpha-engine-config-I15808 (Brian 2026-12-17: the book stays at the open).
+
+    The warm-up runs the session's own provisioning and pinned venv build, so a
+    build that breaks pages about 09:00. It is not a broker unit: it takes no
+    gateway address and never holds the trader's client id. It ends before the
+    session starts, so the session never waits on the provision lock it holds,
+    and it is not gated by the session's hours gate (it runs before 09:25)."""
+    warmup, session = "alpha-engine-trader-warmup", "alpha-engine-trader-session"
+    service = _unit(SYSTEMD / f"{warmup}.service")["Service"]
+    session_service = _unit(SYSTEMD / f"{session}.service")["Service"]
+    assert service["ExecStartPre"] == session_service["ExecStartPre"]
+    assert service["EnvironmentFile"] == session_service["EnvironmentFile"]
+    assert service["ExecStart"].replace("session_warmup", "daily_session") == session_service["ExecStart"]
+    assert warmup not in BROKER_UNITS
+    assert _start_minutes(warmup) + _timeout_minutes(warmup) < _start_minutes(session)
+    assert "ExecCondition" not in service
+    assert _unit(SYSTEMD / f"{warmup}.service")["Unit"]["OnFailure"] == f"{FAILURE_NOTIFIER}%n.service"
 
 
 def test_the_two_day_bound_runs_never_catch_up_at_boot() -> None:
