@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from io import BytesIO
 from unittest.mock import MagicMock, patch
 
+import pytest
+from botocore.exceptions import ClientError
+from krepis import alerts as krepis_alerts
+
 from executor.notifier import send_daemon_status, send_trade_alert
+
+_REAL_PUBLISH = krepis_alerts.publish
 
 
 @patch("executor.notifier.get_flow_doctor", return_value=None)
@@ -113,59 +121,61 @@ def test_send_daemon_status_true_when_dispatched():
         assert send_daemon_status("all good") is True
 
 
-@patch("executor.notifier.get_flow_doctor", return_value=None)
-def test_publish_ops_alert_sns_only_when_flow_doctor_inactive(_mock_fd):
-    from nousergon_lib import alerts
+def test_publish_ops_alert_uses_the_krepis_dedup_window():
+    from krepis import alerts
 
     from executor.notifier import publish_ops_alert
 
-    with patch.object(alerts, "publish") as publish_mock:
-        publish_ops_alert(
-            "turnover breach",
-            severity="WARN",
-            source="test",
-            dedup_key="k1",
-        )
-    publish_mock.assert_called_once()
-    assert publish_mock.call_args.kwargs["telegram"] is False
-    assert publish_mock.call_args.kwargs["dedup_key"] == "k1"
-    assert "dedup_window_min" not in publish_mock.call_args.kwargs  # the library default stands
-
-
-@patch("executor.notifier.get_flow_doctor", return_value=None)
-def test_publish_ops_alert_passes_a_dedup_window(_mock_fd):
-    from nousergon_lib import alerts
-
-    from executor.notifier import publish_ops_alert
-
-    with patch.object(alerts, "publish") as publish_mock:
-        publish_ops_alert("ib 2172", severity="warning", source="t", dedup_key="k2", dedup_window_min=1440)
-    assert publish_mock.call_args.kwargs["dedup_window_min"] == 1440
-
-
-@patch("executor.notifier.get_flow_doctor")
-def test_publish_ops_alert_routes_telegram_via_flow_doctor(mock_get_fd):
-    """A Telegram-only send does not confirm the krepis dedup key."""
-    from nousergon_lib import alerts
-
-    from executor.notifier import publish_ops_alert
-
-    mock_fd = MagicMock()
-    mock_fd.notify_event.return_value = "rid-1"
-    mock_fd.last_dispatched.return_value = True
-    mock_get_fd.return_value = mock_fd
-    with patch.object(alerts, "publish", return_value=alerts.PublishResult()) as publish_mock:
+    with patch.object(alerts, "publish", return_value=alerts.PublishResult()) as publish:
+        assert not publish_ops_alert("ib 2172", severity="warning", source="t", dedup_key="default")
+        assert "dedup_window_min" not in publish.call_args.kwargs
         assert not publish_ops_alert(
-            "turnover breach",
-            severity="ERROR",
-            source="alpha-engine/executor/turnover_tripwire.py",
-            dedup_key="k2",
+            "ib 2172", severity="warning", source="t", dedup_key="dated", dedup_window_min=1440,
         )
-    publish_mock.assert_called_once()
-    assert publish_mock.call_args.kwargs["telegram"] is False
-    mock_fd.notify_event.assert_called_once()
-    assert mock_fd.notify_event.call_args.kwargs["severity"] == "error"
-    assert mock_fd.notify_event.call_args.kwargs["dedup_key"] == "k2"
+    assert publish.call_args.kwargs["dedup_window_min"] == 1440
+
+
+def test_telegram_only_success_writes_the_krepis_receipt_and_the_retry_dedups(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+):
+    from krepis import alert_tiers, alerts
+
+    from executor.ibgateway_health import HUMAN_ACTION_RETIRED_BUILD
+    from executor.notifier import publish_ops_alert
+
+    objects: dict[str, bytes] = {}
+
+    class S3:
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, BytesIO]:
+            if Key not in objects:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": BytesIO(objects[Key])}
+
+        def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **conditions: str) -> None:
+            objects[Key] = Body
+
+    monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
+    monkeypatch.setattr(alerts, "publish", _REAL_PUBLISH)
+    monkeypatch.setattr("boto3.client", lambda service, **kwargs: S3())
+    monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: None)
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **kwargs: False)
+    monkeypatch.setattr(
+        alert_tiers, "resolve_tier",
+        lambda *_: alert_tiers.TierDecision(tier=alert_tiers.TIER_PAGE, reason="test"),
+    )
+    telegram = MagicMock(return_value=alerts.ChannelResult(ok=True))
+    monkeypatch.setattr(alerts, "_publish_telegram", telegram)
+
+    opts = {"severity": "error", "source": "test", "dedup_key": "ib-2172-2026-12-17"}
+    message = f"Gateway build retired\n{HUMAN_ACTION_RETIRED_BUILD}"
+    assert publish_ops_alert(message, **opts, dedup_window_min=1440)
+    receipts = [
+        json.loads(body) for key, body in objects.items() if key.startswith(alerts.DEDUP_MARKER_PREFIX)
+    ]
+    assert [receipt["dedup_key"] for receipt in receipts] == [opts["dedup_key"]]
+    assert publish_ops_alert(message, **opts, dedup_window_min=1440)
+    telegram.assert_called_once()
+    assert "unconfirmed" not in caplog.text
 
 
 def _rate_limited_fd():
