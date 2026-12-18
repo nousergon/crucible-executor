@@ -30,9 +30,16 @@ import argparse
 import contextlib
 import datetime as dt
 import logging
+import os
 import re
-from collections.abc import Callable, Generator
+import sys
+import time
+from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from executor.v2_market_alert import Broker
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +61,10 @@ _IBC_LOG_TAIL_BYTES = 512 * 1024
 GENERIC_GATEWAY_ACTION = "HUMAN ACTION: check ibgateway.service and the IB Gateway login on the trader box"
 #: How the operator replaces a retired build. The one home for this text: the
 #: 2172 alert, the port-never-opened diagnosis and the shell wait all read it.
-UPGRADE_STEP = "install IBKR's current standalone IB Gateway build on the trader box (DOCS.md section 5)"
+UPGRADE_STEP = (
+    "run sudo bash infrastructure/upgrade-ibgateway.sh <new build> on the trader box "
+    "in a maintenance window (DOCS.md section 5)"
+)
 RETIRED_BUILD_ACTION = f"IB retired this gateway build: {UPGRADE_STEP}"
 HUMAN_ACTION_RETIRED_BUILD = f"HUMAN ACTION: {RETIRED_BUILD_ACTION}"
 
@@ -212,19 +222,107 @@ def gateway_human_action(default: str, log_dir: Path | None = None) -> str:
     return HUMAN_ACTION_RETIRED_BUILD if retired_build_in_ibc_log(log_dir) else default
 
 
-def _main() -> int:
-    """``python -m executor.ibgateway_health --retired-build-action``.
+#: Exit codes of ``--api-ready``: 0 ready; 2 never retry (no usable client id,
+#: or the gateway is logged in to a LIVE account); a timeout comes from the
+#: caller's ``timeout``.
+API_READY_OK = 0
+API_READY_REFUSED = 2
 
-    Prints the HUMAN ACTION for a gateway whose port never opened; the shell
-    wait (``infrastructure/wait-for-ibgateway.sh``) uses it so the text and the
-    detector have this module as their only home.
+ReadBroker = Callable[..., "Broker"]
+
+
+def allocation_error(env: Mapping[str, str], client_id_text: str) -> str | None:
+    """Why the read-only readiness session must not connect, or None.
+
+    The client id is the market notices' own (``CRUCIBLE_V2_ALERT_IB_CLIENT_ID``,
+    set only in their units); the trader's session and master ids from its env
+    file and v1's ids are refused, as :func:`executor.v2_market_alert.read_broker`
+    refuses them.
     """
-    parser = argparse.ArgumentParser(description="Name the action for an IB Gateway whose port never opened")
-    parser.add_argument("--retired-build-action", action="store_true", required=True)
+    from executor.v2_market_alert import CLIENT_ID_VAR, refused_client_ids
+
+    if not client_id_text.isdigit():
+        return f"{CLIENT_ID_VAR} is unset or not a number"
+    if int(client_id_text) in refused_client_ids(env):
+        return f"client id {client_id_text} is one the trader or v1 uses"
+    return None
+
+
+def api_ready(
+    env: Mapping[str, str],
+    client_id: int,
+    *,
+    read: ReadBroker | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Poll a READ-ONLY API session until the gateway answers on a paper account.
+
+    Returns :data:`API_READY_OK`, or :data:`API_READY_REFUSED` for a refused
+    client id or a live account (never retried). Any other failure retries;
+    the caller bounds the wait.
+    """
+    from executor.v2_market_alert import read_broker
+
+    reader = read or read_broker
+    while True:
+        result = reader(env, client_id, want_orders=False)
+        if result.error is None and result.account_kind == "paper":
+            return API_READY_OK
+        if result.error is None and result.account_kind == "live":
+            print("the gateway is logged in to a LIVE account; refusing", file=sys.stderr)
+            return API_READY_REFUSED
+        if result.error is not None and result.error.startswith("client id "):
+            print(result.error, file=sys.stderr)
+            return API_READY_REFUSED
+        sleep(2)
+
+
+def _main() -> int:
+    """``python -m executor.ibgateway_health MODE``.
+
+    ``--retired-build-action`` prints the HUMAN ACTION for a gateway whose port
+    never opened (``infrastructure/wait-for-ibgateway.sh``).
+    ``--ibc-log-tail`` prints the tail of the newest IBC log.
+    ``--api-ready`` waits for a read-only paper-account handshake, on the
+    client id in ``CRUCIBLE_V2_ALERT_IB_CLIENT_ID`` against the trader's env
+    file; with ``--check-only`` it only validates that allocation
+    (``infrastructure/upgrade-ibgateway.sh``).
+    """
+    from executor.v2_market_alert import CLIENT_ID_VAR
+    from executor.v2_trade_alert import TRADER_ENV, read_env_file
+
+    parser = argparse.ArgumentParser(description="IB Gateway health")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--retired-build-action", action="store_true")
+    modes.add_argument("--ibc-log-tail", action="store_true")
+    modes.add_argument("--api-ready", action="store_true")
     parser.add_argument("--log-dir", type=Path)
+    parser.add_argument("--env-file", type=Path, default=TRADER_ENV)
+    parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
-    print(gateway_human_action(GENERIC_GATEWAY_ACTION, args.log_dir))
-    return 0
+    if args.retired_build_action:
+        print(gateway_human_action(GENERIC_GATEWAY_ACTION, args.log_dir))
+        return 0
+    if args.ibc_log_tail:
+        log = _ibc_log_tail(args.log_dir)
+        if log is not None:
+            name, tail = log
+            print(f"IBC log tail ({name}):")
+            print("\n".join(tail.splitlines()[-40:]))
+        return 0
+    try:
+        env = read_env_file(args.env_file)
+    except OSError as exc:
+        print(f"trader env file not readable: {exc}", file=sys.stderr)
+        return API_READY_REFUSED
+    raw = os.environ.get(CLIENT_ID_VAR, "").strip()
+    refused = allocation_error(env, raw)
+    if refused is not None:
+        print(refused, file=sys.stderr)
+        return API_READY_REFUSED
+    if args.check_only:
+        return API_READY_OK
+    return api_ready(env, int(raw))
 
 
 if __name__ == "__main__":

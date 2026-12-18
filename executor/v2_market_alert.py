@@ -115,7 +115,7 @@ AFTER_CLOSE = (
 )
 
 #: This alert's own IB API client id, set in its units. Never one the trader
-#: uses (:func:`_refused_client_ids`) and never v1's 1-3.
+#: uses (:func:`refused_client_ids`) and never v1's 1-3.
 CLIENT_ID_VAR = "CRUCIBLE_V2_ALERT_IB_CLIENT_ID"
 _V1_CLIENT_IDS = frozenset({1, 2, 3})
 _TRADER_CLIENT_ID_VARS = ("CRUCIBLE_TRADER_IB_CLIENT_ID", "CRUCIBLE_TRADER_IB_MASTER_CLIENT_ID")
@@ -311,7 +311,7 @@ def boot_pull_failures(log: Path = BOOT_PULL_LOG) -> str | None:
     return found or None
 
 
-def _refused_client_ids(env: Mapping[str, str]) -> set[int]:
+def refused_client_ids(env: Mapping[str, str]) -> set[int]:
     refused = set(_V1_CLIENT_IDS)
     for var in _TRADER_CLIENT_ID_VARS:
         value = env.get(var, "").strip()
@@ -348,7 +348,7 @@ def read_broker(env: Mapping[str, str], client_id: int, *, want_orders: bool) ->
     Never raises: anything that stops the read is returned as ``error``, which
     the notice reports as a failed line.
     """
-    if client_id in _refused_client_ids(env):
+    if client_id in refused_client_ids(env):
         return Broker(error=f"client id {client_id} is one the trader or v1 uses; not connecting")
     host = env.get("CRUCIBLE_TRADER_IB_HOST", "127.0.0.1")
     try:
