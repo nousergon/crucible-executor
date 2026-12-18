@@ -278,7 +278,7 @@ def test_the_two_day_bound_runs_never_catch_up_at_boot() -> None:
 
 
 def _start_minutes(stem: str) -> int:
-    hour, minute = map(int, re.search(r"(\d\d):(\d\d):00", TRADER_UNITS[stem][1]).groups())
+    hour, minute = map(int, re.search(r"(\d\d):(\d\d):00", _unit(SYSTEMD / f"{stem}.timer")["Timer"]["OnCalendar"]).groups())
     return hour * 60 + minute
 
 
@@ -401,7 +401,8 @@ def test_the_calendar_specs_parse(tmp_path: Path) -> None:
     analyze = subprocess.run(["which", "systemd-analyze"], capture_output=True, text=True)
     if analyze.returncode != 0:
         pytest.skip("systemd-analyze not installed")
-    for stem, (_, on_calendar, _) in TRADER_UNITS.items():
+    for stem in TRADER_UNITS:
+        on_calendar = _unit(SYSTEMD / f"{stem}.timer")["Timer"]["OnCalendar"]
         result = subprocess.run(["systemd-analyze", "calendar", on_calendar], capture_output=True, text=True)
         assert result.returncode == 0, f"{stem}: {result.stderr}"
 
