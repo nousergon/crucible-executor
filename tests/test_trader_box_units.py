@@ -550,7 +550,7 @@ def test_the_watchdog_fires_every_five_minutes_in_market_hours_and_at_the_hard_s
     calendars = _calendars(WATCHDOG)
     assert calendars == [
         f"Mon..Fri *-*-* {WATCHDOG_START:%H}..15:{WATCHDOG_START:%M}/{WATCHDOG_INTERVAL.seconds // 60}:00 {NEW_YORK}",
-        "Mon..Fri *-*-* 16:05:00 America/New_York",
+        f"Mon..Fri *-*-* 16:05:00 {NEW_YORK}",
     ]
     assert _calendars(SESSION) == [f"Mon..Fri *-*-* {SESSION_OPEN:%H:%M}:00 {NEW_YORK}"]
     assert (w.HARD_STOP_AT.hour, w.HARD_STOP_AT.minute) == (16, 5)

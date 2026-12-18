@@ -47,18 +47,16 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
-from zoneinfo import ZoneInfo
 
 from krepis.telegram import INFORMATIONAL, brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day
 
+from executor.session_schedule import NEW_YORK
 from executor.session_schedule import SESSION_OPEN as WINDOW_OPEN
 from executor.v2_market_alert import CONSOLE_URL, ENTRY_WATCH_PREFIX
 from executor.v2_trade_alert import TRADER_ENV, Doc, Store, open_store, read_env_file
 
 logger = logging.getLogger(__name__)
-
-NEW_YORK = ZoneInfo("America/New_York")
 
 #: The watchdog's last pass is 16:05 (its ``HARD_STOP_UNTIL``): it catches the
 #: 15:55 expiry releases.

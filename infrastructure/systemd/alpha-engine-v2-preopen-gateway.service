@@ -6,7 +6,9 @@ Type=oneshot
 User=ec2-user
 WorkingDirectory=/home/ec2-user/alpha-engine
 ExecStart=/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_preopen_gateway
-TimeoutStartSec=2min
+# Budget: up to 60 s waiting for the port, then a publish and, on the tick at
+# the open, one retry 5 s later. Ticks are 5 minutes apart.
+TimeoutStartSec=3min
 StandardOutput=journal
 StandardError=journal
 Environment=PYTHONPATH=/home/ec2-user/alpha-engine

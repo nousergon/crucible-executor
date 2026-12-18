@@ -1,4 +1,14 @@
-"""Page on a closed paper API port from the watchdog's pre-open ticks."""
+"""Page on a closed paper API port from the watchdog's pre-open ticks.
+
+The watchdog timer fires every :data:`WATCHDOG_INTERVAL` from
+:data:`WATCHDOG_START`, and each tick starts this oneshot. Its window runs to
+one interval past :data:`SESSION_OPEN`, so the tick at the open is the final
+one. That final tick is the catch-up: a box whose timer activates after the
+last pre-open tick (a late boot at 09:26) still gets one probe at the open,
+with no boot grace, and pages when the port is closed. The publisher's dated
+key means a page already delivered today is not repeated. A final tick whose
+send is unconfirmed retries once before it gives up.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +40,10 @@ CONNECT_TIMEOUT_S = 1.0
 #: A box this young may still be starting the gateway (boot-pull, Xvfb, IBC
 #: login); the box normally boots at about 08:15, 45 minutes before 09:00.
 BOOT_GRACE = dt.timedelta(minutes=10)
+#: Pause before the final tick's one delivery retry.
+RETRY_PAUSE = dt.timedelta(seconds=5)
+#: One page per day: the publisher's dedup window for the dated key.
+DEDUP_WINDOW_MIN = 24 * 60
 
 SOURCE = "crucible-executor/executor/v2_preopen_gateway.py"
 
@@ -79,9 +93,21 @@ def wait_for_port(
         sleep(min(poll.total_seconds(), wait.total_seconds() - waited))
 
 
+def _at(day: dt.date, time_of_day: dt.time) -> dt.datetime:
+    return dt.datetime.combine(day, time_of_day, NEW_YORK)
+
+
 def in_window(now: dt.datetime) -> bool:
+    """A tick from the first pre-open tick through the tick at the open."""
     local = now.astimezone(NEW_YORK)
-    return WATCHDOG_START <= local.time() < SESSION_OPEN and is_trading_day(local.date())
+    end = _at(local.date(), SESSION_OPEN) + WATCHDOG_INTERVAL
+    return _at(local.date(), WATCHDOG_START) <= local < end and is_trading_day(local.date())
+
+
+def is_final_tick(now: dt.datetime) -> bool:
+    """The tick at the open: no later tick can page or retry before the session."""
+    local = now.astimezone(NEW_YORK)
+    return local >= _at(local.date(), SESSION_OPEN)
 
 
 def decide(
@@ -110,18 +136,12 @@ def alert_message(day: str, *, at: str, waited_s: float, gateway_unit: str) -> s
 
 
 def _publish(message: str, dedup_key: str) -> bool:
-    from krepis import alerts
+    """Confirmed delivery, as the executor's one ops-alert contract reports it."""
+    from executor.notifier import publish_ops_alert
 
-    # A single publisher owns both channels and the confirmed-delivery marker.
-    result = alerts.publish(
-        message=message,
-        severity="error",
-        source=SOURCE,
-        dedup_key=dedup_key,
-        dedup_window_min=24 * 60,
-        raise_on_total_failure=False,
+    return publish_ops_alert(
+        message, severity="error", source=SOURCE, dedup_key=dedup_key, dedup_window_min=DEDUP_WINDOW_MIN,
     )
-    return result.sns.ok or result.telegram.ok or result.dedup_skipped
 
 
 def _systemctl(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -131,6 +151,14 @@ def _systemctl(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
 _now_utc = partial(dt.datetime.now, dt.UTC)
 
 
+def _send(alert: Alert, text: str, key: str) -> tuple[bool, str]:
+    try:
+        if alert(text, key):
+            return True, ""
+        return False, "no channel confirmed delivery"
+    except Exception as exc:  # noqa: BLE001 -- an undelivered page is retried, never raised
+        return False, f"{type(exc).__name__}: {exc}"[:200]
+
 
 def check(
     *,
@@ -139,13 +167,14 @@ def check(
     alert: Alert = _publish,
     run: Runner = _systemctl,
     wait: Callable[[Probe], tuple[bool, float]] = wait_for_port,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Result:
     """Check on an existing watchdog tick, with no local delivery state."""
     start = now().astimezone(NEW_YORK)
     day = start.date().isoformat()
     if not in_window(start):
         return Result("outside_window", day)
-    last_tick = start >= dt.datetime.combine(start.date(), SESSION_OPEN, NEW_YORK) - WATCHDOG_INTERVAL
+    last_tick = is_final_tick(start)
     is_open, waited = wait(probe)
     observed_at = now().astimezone(NEW_YORK)
     booted = None
@@ -166,14 +195,12 @@ def check(
     except (OSError, subprocess.TimeoutExpired):
         gateway = "unknown"
     text = alert_message(day, at=f"{observed_at:%H:%M}", waited_s=waited, gateway_unit=gateway)
-    detail = ""
-    try:
-        delivered = alert(text, f"preopen-gateway-port-closed-{day}")
-        if not delivered:
-            detail = "no channel confirmed delivery"
-    except Exception as exc:  # noqa: BLE001 -- the next tick retries
-        delivered = False
-        detail = f"{type(exc).__name__}: {exc}"[:200]
+    key = f"preopen-gateway-port-closed-{day}"
+    delivered, detail = _send(alert, text, key)
+    if not delivered and last_tick:
+        # No later tick retries this one: try once more inside the deadline.
+        sleep(RETRY_PAUSE.total_seconds())
+        delivered, detail = _send(alert, text, key)
     return Result(
         "alerted" if delivered else "alert_failed", day,
         waited_s=round(waited, 1), gateway_unit=gateway, detail=detail,

@@ -10,9 +10,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from krepis import alerts
 
-from executor import ibgateway_health
+from executor import ibgateway_health, notifier
 from executor import v2_preopen_gateway as g
 from executor.session_schedule import NEW_YORK
 
@@ -60,31 +59,57 @@ def test_check_uses_post_probe_time_when_boot_grace_expires(tmp_path: Path, monk
     assert key == f"preopen-gateway-port-closed-{DAY}"
 
 
-@pytest.mark.parametrize(
-    ("day", "sns_ok", "telegram_ok", "dedup_skipped", "confirmed"),
-    [
-        (DAY, False, False, False, False),
-        (DAY, True, False, False, True),
-        (DAY, False, False, True, True),
-        (DAY + dt.timedelta(days=1), False, True, False, True),
-    ],
-)
-def test_dated_publisher_uses_only_confirmed_delivery(
-    monkeypatch: pytest.MonkeyPatch, day: dt.date, sns_ok: bool, telegram_ok: bool,
-    dedup_skipped: bool, confirmed: bool,
+@pytest.mark.parametrize(("day", "confirmed"), [(DAY, False), (DAY, True), (DAY + dt.timedelta(days=1), True)])
+def test_the_page_uses_the_ops_alert_confirmation_and_a_dated_key(
+    monkeypatch: pytest.MonkeyPatch, day: dt.date, confirmed: bool,
 ) -> None:
-    adapter = Mock(return_value=alerts.PublishResult(
-        sns=alerts.ChannelResult(ok=sns_ok),
-        telegram=alerts.ChannelResult(ok=telegram_ok),
-        dedup_skipped=dedup_skipped,
-    ))
-    monkeypatch.setattr(alerts, "publish", adapter)
+    publish = Mock(return_value=confirmed)
+    monkeypatch.setattr(notifier, "publish_ops_alert", publish)
     result = g.check(
         now=lambda: dt.datetime.combine(day, dt.time(9, 25), NEW_YORK),
         wait=lambda _: (False, 60.0), run=_box,
     )
     assert result.outcome == ("alerted" if confirmed else "alert_failed")
-    assert adapter.call_args.kwargs["dedup_key"] == f"preopen-gateway-port-closed-{day}"
+    publish.assert_called_once()  # a pre-open tick leaves the retry to the next tick
+    assert publish.call_args.kwargs == {
+        "severity": "error", "source": g.SOURCE,
+        "dedup_key": f"preopen-gateway-port-closed-{day}", "dedup_window_min": 24 * 60,
+    }
+
+
+def test_a_timer_activated_after_the_last_preopen_tick_pages_at_the_open() -> None:
+    """Late boot at 09:26: the 09:30 tick probes once and pages, with no boot grace."""
+    def booted_at_0926(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if "--property=KernelTimestamp" in argv:
+            return subprocess.CompletedProcess(list(argv), 0, f"KernelTimestamp=@{int(_at(26).timestamp())}\n", "")
+        return _box(argv)
+
+    assert g.decide(_at(30), _at(26), port_open=False, last_tick=False) == "wait"  # grace alone would hold it
+    send = Mock(return_value=True)
+    result = g.check(now=lambda: _at(30), wait=lambda _: (False, 60.0), run=booted_at_0926, alert=send)
+    assert result.outcome == "alerted"
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("minute", "deliveries", "outcome", "sends"),
+    [
+        (30, [False, True], "alerted", 2),
+        (30, [RuntimeError("sns down"), False], "alert_failed", 2),
+        (25, [False, True], "alert_failed", 1),
+    ],
+)
+def test_only_the_final_tick_retries_an_unconfirmed_page_once(
+    minute: int, deliveries: list[bool | Exception], outcome: str, sends: int,
+) -> None:
+    send = Mock(side_effect=deliveries)
+    pauses: list[float] = []
+    result = g.check(
+        now=lambda: _at(minute), wait=lambda _: (False, 60.0), run=_box, alert=send, sleep=pauses.append,
+    )
+    assert result.outcome == outcome
+    assert send.call_count == sends
+    assert pauses == [g.RETRY_PAUSE.total_seconds()] * (sends - 1)
 
 
 def test_an_open_port_does_not_read_systemd_or_publish() -> None:
@@ -92,7 +117,7 @@ def test_an_open_port_does_not_read_systemd_or_publish() -> None:
     assert g.check(now=lambda: _at(25), probe=lambda: True, run=unused, alert=unused).outcome == "open"
 
 
-@pytest.mark.parametrize("now", [_at(0) - dt.timedelta(minutes=1), _at(30), _at(0).replace(day=25)])
+@pytest.mark.parametrize("now", [_at(0) - dt.timedelta(minutes=1), _at(35), _at(0).replace(day=25)])
 def test_outside_the_nyse_window_does_not_probe(now: dt.datetime) -> None:
     wait = Mock(side_effect=AssertionError("outside-window tick probed"))
     assert g.check(now=lambda: now, wait=wait).outcome == "outside_window"
