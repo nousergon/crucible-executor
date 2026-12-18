@@ -299,6 +299,18 @@ def test_trading_notice_goes_to_trades_without_flow_doctor(monkeypatch):
     assert mock_send.call_args.kwargs == {"message_thread_id": 5, "auto_fix": INFORMATIONAL}
 
 
+def test_a_silent_trading_notice_is_sent_without_a_push(monkeypatch):
+    """alpha-engine-config-I14071: a healthy market notice is recorded as info, not warning."""
+    from executor.notifier import send_trading_notice
+
+    monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_TRADES", "5")
+    with patch("executor.notifier.send_message", return_value=True) as mock_send:
+        assert send_trading_notice("m", auto_fix="x", silent=True) is True
+    assert mock_send.call_args.kwargs == {
+        "message_thread_id": 5, "auto_fix": "x", "disable_notification": True,
+    }
+
+
 def test_trading_notice_falls_back_to_ops_health_then_no_topic(monkeypatch):
     from executor.notifier import send_trading_notice
 

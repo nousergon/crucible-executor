@@ -842,6 +842,12 @@ def render_close(f: CloseFacts) -> tuple[str, str]:
 # --- shared ---------------------------------------------------------------------
 
 
+def send_market_notice(text: str, *, auto_fix: str) -> bool:
+    """Send an OPEN/CLOSED notice; a healthy one (INFORMATIONAL) goes silent, so it is
+    recorded as info. One with a failed check keeps its push (alpha-engine-config-I14071)."""
+    return send_trading_notice(text, auto_fix=auto_fix, silent=auto_fix == INFORMATIONAL)
+
+
 def _finish(headline: str, checks: Sequence[Check], auto_fix: str) -> tuple[str, str]:
     """The headline, one line per check, the footer (only when a check failed), the link."""
     body = "\n".join([headline, *(c.render() for c in checks)])
@@ -955,7 +961,7 @@ def notify(
     client_id: int,
     run: Runner = _run,
     broker: Callable[..., Broker] = read_broker,
-    send: Callable[..., bool] = send_trading_notice,
+    send: Callable[..., bool] = send_market_notice,
     sent_dir: Path = SENT_DIR,
     boot_pull_log: Path = BOOT_PULL_LOG,
 ) -> Outcome:

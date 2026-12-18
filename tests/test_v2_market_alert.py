@@ -536,3 +536,17 @@ def test_main_refuses_anything_but_open_or_close(argv: list[str]) -> None:
 def test_main_requires_its_own_client_id(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(m.CLIENT_ID_VAR, raising=False)
     assert m.main(["open"]) == 2
+
+
+def test_a_healthy_market_notice_is_silent_and_one_with_a_failed_check_pushes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """alpha-engine-config-I14071: routine OPEN/CLOSED notices were recorded as warnings."""
+    calls: list[bool] = []
+
+    def fake(text: str, *, auto_fix: str, silent: bool = False) -> bool:
+        calls.append(silent)
+        return True
+
+    monkeypatch.setattr(m, "send_trading_notice", fake)
+    assert m.send_market_notice("m", auto_fix=INFORMATIONAL) is True
+    assert m.send_market_notice("m", auto_fix="the watchdog restarts it") is True
+    assert calls == [True, False]

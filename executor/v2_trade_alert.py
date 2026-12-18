@@ -45,6 +45,7 @@ environment.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import sys
@@ -74,6 +75,12 @@ ENTRY_WATCH_PREFIX = "trader/entry_watch/"
 #: A run record older than this was not written by the session that just
 #: ended: this run wrote nothing (it died before its manifest).
 FRESH_WITHIN = dt.timedelta(hours=3)
+
+#: The box's own disk, where a delivered session status leaves a marker so a rerun
+#: of this unit the same day does not send the same message again
+#: (alpha-engine-config-I14071: "NO ORDERS PLACED" for 11-30 went out three times
+#: in 20 minutes as the watchdog restarted the session and each end started this unit).
+STATE_DIR = Path("/home/ec2-user/.local/state/crucible-v2/trade-alert")
 
 _NEW_YORK = ZoneInfo("America/New_York")
 
@@ -461,6 +468,35 @@ class Outcome:
         return not self.summary_delivered or self.run_unreadable or self.fills_unreadable
 
 
+def _status_once(status: Callable[..., bool], text: str, *, day: str, state_dir: Path) -> bool:
+    """Send a session status once per day and condition.
+
+    The condition is the whole message (day, verdict, reason, order counts): a
+    restart that places orders or fails for another reason changes it and sends,
+    an identical repeat does not. The marker is written only after delivery, so a
+    failed send is retried by the next run. A suppressed repeat returns True (it
+    was delivered earlier), so it never fails the unit. An unusable state
+    directory sends rather than stays silent.
+    """
+    headline = text.split("\n", 1)[0]
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    marker = state_dir / f"{day}-{digest}"
+    try:
+        if marker.exists():
+            logger.info("v2 trade alert: already sent today, not repeating: %s", headline)
+            return True
+    except OSError:
+        logger.warning("v2 trade alert: cannot read %s; sending", marker, exc_info=True)
+    delivered = bool(status(text, essential=True))
+    if delivered:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{dt.datetime.now(dt.UTC).isoformat()}\n{headline}\n")
+        except OSError:
+            logger.warning("v2 trade alert: could not record %s", marker, exc_info=True)
+    return delivered
+
+
 def _read_shortfall(store: Store, day: str, run: Mapping[str, object]) -> tuple[Doc | None, str | None]:
     """``(shortfall, unreadable reason)`` for an ``ok`` run.
 
@@ -537,29 +573,39 @@ def run_alerts(
     now: dt.datetime,
     trade: Callable[..., bool] = send_trade_alert,
     status: Callable[..., bool] = send_daemon_status,
+    state_dir: Path | None = None,
 ) -> Outcome:
-    """Send the session's alerts; returns what was delivered."""
+    """Send the session's alerts; returns what was delivered.
+
+    Each status message goes once per day and condition (:func:`_status_once`);
+    per-fill alerts are untouched.
+    """
+    state = STATE_DIR if state_dir is None else state_dir
     newest = store.newest_run()
     today = now.astimezone(_NEW_YORK).date().isoformat()
     if newest is None or now - newest[1] > FRESH_WITHIN:
-        ok = status(
+        ok = _status_once(
+            status,
             f"*v2 session {today}: NO RUN RECORD*\n"
             "The session ended without writing runs/trader.session/{day}/run.json. "
             "It runs all day, so orders it sent before it died may be at the broker; "
             "check the broker. The unit's own failure page carries its journal.",
-            essential=True,
+            day=today,
+            state_dir=state,
         )
         return Outcome(int(bool(ok)), bool(ok))
     day = newest[0]
     run, run_error = store.read(f"{RUNS_PREFIX}{day}/run.json")
     if run is None:
         reason = run_error or "listed but not found"
-        ok = status(
+        ok = _status_once(
+            status,
             f"*v2 session {day}: RUN RECORD UNREADABLE ({_short(reason)})*\n"
             "Whether orders were placed is unknown here; no per-fill alert was sent.\n"
             "Auto-fix: none. Resolution: give the trader role read on runs/trader.session/, "
             "then start alpha-engine-v2-trade-alert.service within 3 hours of the session.",
-            essential=True,
+            day=day,
+            state_dir=state,
         )
         return Outcome(int(bool(ok)), bool(ok), run_unreadable=True)
     # A failed run is read too when it FILED its orders before failing (the
@@ -594,7 +640,9 @@ def run_alerts(
             realized_return_pct=None if realized is None else realized[1],
         )
         sent += int(bool(ok))
-    delivered = bool(status(summarize(day, run, shortfall, unreadable=unreadable), essential=True))
+    delivered = _status_once(
+        status, summarize(day, run, shortfall, unreadable=unreadable), day=day, state_dir=state
+    )
     return Outcome(sent + int(delivered), delivered, fills_unreadable=unreadable is not None)
 
 
