@@ -18,7 +18,7 @@ Two pieces, both used by the connect paths in :mod:`executor.ibkr` and
   operator to run the upgrade.
 * :func:`gateway_human_action` names the cause when the gateway never opens its
   port: if the newest IBC log shows the "no longer supported" dialog, the
-  action is the upgrade script, not a re-login.
+  action is the build upgrade (:data:`UPGRADE_STEP`), not a re-login.
 
 Neither ever raises into the connect path: a failure here is logged and the
 caller carries on with what it would have done anyway.
@@ -31,7 +31,6 @@ import contextlib
 import datetime as dt
 import logging
 import re
-import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 
@@ -53,8 +52,10 @@ RETIRED_BUILD_TEXT = "is no longer supported"
 _IBC_LOG_TAIL_BYTES = 512 * 1024
 
 GENERIC_GATEWAY_ACTION = "HUMAN ACTION: check ibgateway.service and the IB Gateway login on the trader box"
-UPGRADE_SCRIPT = "infrastructure/upgrade-ibgateway.sh"
-RETIRED_BUILD_ACTION = f"IB retired this gateway build: run {UPGRADE_SCRIPT} on the trader box"
+#: How the operator replaces a retired build. The one home for this text: the
+#: 2172 alert, the port-never-opened diagnosis and the shell wait all read it.
+UPGRADE_STEP = "install IBKR's current standalone IB Gateway build on the trader box (DOCS.md section 5)"
+RETIRED_BUILD_ACTION = f"IB retired this gateway build: {UPGRADE_STEP}"
 HUMAN_ACTION_RETIRED_BUILD = f"HUMAN ACTION: {RETIRED_BUILD_ACTION}"
 
 #: The alert's dedup window: one alert per (date, severity) per day, across
@@ -77,12 +78,6 @@ def parse_desupport_date(message: str) -> dt.date | None:
         return dt.datetime.strptime(match.group(1), "%Y%m%d").date()
     except ValueError:
         return None
-
-
-def desupport_days_left(message: str, today: dt.date) -> int | None:
-    """Days from ``today`` to the desupport date in ``message`` (negative once past)."""
-    when = parse_desupport_date(message)
-    return None if when is None else (when - today).days
 
 
 def _default_alert(
@@ -140,9 +135,9 @@ def report_ib_warning(
             "Impact: once IB stops accepting the build, the gateway never opens its API port "
             "and no session can trade.\n"
             + (
-                f"You: run {UPGRADE_SCRIPT} on the trader box before {when.isoformat()}."
+                f"You: {UPGRADE_STEP} before {when.isoformat()}."
                 if act
-                else f"You: plan the upgrade ({UPGRADE_SCRIPT} on the trader box) before that date."
+                else f"You: plan the upgrade before that date: {UPGRADE_STEP}."
             )
         )
         severity = "error" if act else "warning"
@@ -218,33 +213,18 @@ def gateway_human_action(default: str, log_dir: Path | None = None) -> str:
 
 
 def _main() -> int:
-    parser = argparse.ArgumentParser(description="Check IB Gateway health")
-    modes = parser.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--retired-build-action", action="store_true")
-    modes.add_argument("--ibc-log-tail", action="store_true")
-    modes.add_argument("--api-ready", type=int, metavar="PORT")
+    """``python -m executor.ibgateway_health --retired-build-action``.
+
+    Prints the HUMAN ACTION for a gateway whose port never opened; the shell
+    wait (``infrastructure/wait-for-ibgateway.sh``) uses it so the text and the
+    detector have this module as their only home.
+    """
+    parser = argparse.ArgumentParser(description="Name the action for an IB Gateway whose port never opened")
+    parser.add_argument("--retired-build-action", action="store_true", required=True)
     parser.add_argument("--log-dir", type=Path)
     args = parser.parse_args()
-    if args.retired_build_action:
-        print(gateway_human_action(GENERIC_GATEWAY_ACTION, args.log_dir))
-        return 0
-
-    if args.ibc_log_tail:
-        log = _ibc_log_tail(args.log_dir)
-        if log is not None:
-            name, tail = log
-            print(f"IBC log tail ({name}):")
-            print("\n".join(tail.splitlines()[-40:]))
-        return 0
-
-    from executor.v2_market_alert import READ_ONLY_ALERT_CLIENT_ID, read_broker
-
-    port = str(args.api_ready)
-    while True:
-        result = read_broker({"CRUCIBLE_TRADER_IB_PORT": port}, READ_ONLY_ALERT_CLIENT_ID, want_orders=False)
-        if result.error is None and result.account_kind == "paper":
-            return 0
-        time.sleep(2)
+    print(gateway_human_action(GENERIC_GATEWAY_ACTION, args.log_dir))
+    return 0
 
 
 if __name__ == "__main__":

@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -58,12 +61,6 @@ def test_no_or_bad_date_is_none(text):
     assert h.parse_desupport_date(text) is None
 
 
-def test_days_left_counts_to_the_date():
-    assert h.desupport_days_left(WARNING_2172, dt.date(2026, 10, 31)) == 45
-    assert h.desupport_days_left(WARNING_2172, dt.date(2026, 12, 17)) == -2
-    assert h.desupport_days_left("nothing", dt.date(2026, 12, 1)) is None
-
-
 # --- the threshold ---------------------------------------------------------------
 
 
@@ -82,7 +79,7 @@ def test_45_days_out_warns(caplog):
     assert call["severity"] == "warning"
     assert call["source"] == "ibgateway_desupport"
     assert "2026-12-15" in call["message"] and "45 day(s)" in call["message"]
-    assert h.UPGRADE_SCRIPT in call["message"]
+    assert h.UPGRADE_STEP in call["message"]
     assert call["dedup_key"] == "ib-2172-2026-12-15-warning-2026-10-31"
     assert call["dedup_window_min"] == 24 * 60
     assert any(r.levelname == "WARNING" and "2026-12-15" in r.getMessage() for r in caplog.records)
@@ -93,7 +90,7 @@ def test_14_days_out_asks_the_operator():
     assert h.report_ib_warning("2172", WARNING_2172, today=DESUPPORT - dt.timedelta(days=14), alert=alerts)
     ((call,),) = [alerts.calls]
     assert call["severity"] == "error"
-    assert f"You: run {h.UPGRADE_SCRIPT}" in call["message"]
+    assert f"You: {h.UPGRADE_STEP} before 2026-12-15." in call["message"]
 
 
 def test_one_alert_per_date_and_severity_per_day():
@@ -195,7 +192,7 @@ def test_retired_build_in_the_newest_log_names_the_upgrade(tmp_path):
     _log(tmp_path / "ibc-3.23.0_GATEWAY-1044_Thursday.txt", f"... {DIALOG} ...", 2_000)
     assert h.retired_build_in_ibc_log(tmp_path) is True
     assert h.gateway_human_action(DEFAULT, tmp_path) == h.HUMAN_ACTION_RETIRED_BUILD
-    assert "infrastructure/upgrade-ibgateway.sh" in h.HUMAN_ACTION_RETIRED_BUILD
+    assert h.UPGRADE_STEP in h.HUMAN_ACTION_RETIRED_BUILD
 
 
 def test_only_the_newest_log_counts(tmp_path):
@@ -228,3 +225,55 @@ def test_default_dir_is_read_at_call_time(tmp_path, monkeypatch):
     _log(tmp_path / "ibc.txt", DIALOG, 1_000)
     monkeypatch.setattr(h, "IBC_LOG_DIR", tmp_path)
     assert h.gateway_human_action(DEFAULT) == h.HUMAN_ACTION_RETIRED_BUILD
+
+
+# --- the shell wait reads the same diagnosis --------------------------------------
+
+WAIT_SCRIPT = Path(__file__).parent.parent / "infrastructure" / "wait-for-ibgateway.sh"
+
+
+def _closed_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _run_wait(repo: Path, log_dir: Path) -> subprocess.CompletedProcess[str]:
+    """The real script, copied into ``repo`` with a one-second wait."""
+    (repo / "infrastructure").mkdir(parents=True)
+    script = repo / "infrastructure" / "wait-for-ibgateway.sh"
+    script.write_text(WAIT_SCRIPT.read_text().replace("MAX_WAIT=120", "MAX_WAIT=1"))
+    return subprocess.run(
+        ["bash", str(script), str(_closed_port())],
+        env={**os.environ, "IBC_LOG_DIR": str(log_dir), "PYTHONPATH": str(WAIT_SCRIPT.parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_shell_wait_prints_the_modules_retired_build_action(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    _log(logs / "ibc.txt", DIALOG, 1_000)
+    repo = tmp_path / "repo"
+    (repo / ".venv" / "bin").mkdir(parents=True)
+    python = repo / ".venv" / "bin" / "python"
+    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    python.chmod(0o755)
+    result = _run_wait(repo, logs)
+    assert result.returncode == 1
+    assert h.HUMAN_ACTION_RETIRED_BUILD in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_without_the_venv_the_shell_wait_points_at_the_module_and_copies_no_text(tmp_path):
+    result = _run_wait(tmp_path / "repo", tmp_path / "logs")
+    assert result.returncode == 1
+    assert "executor.ibgateway_health --retired-build-action" in result.stdout
+    assert h.GENERIC_GATEWAY_ACTION not in result.stdout
+    assert h.HUMAN_ACTION_RETIRED_BUILD not in result.stdout

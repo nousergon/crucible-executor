@@ -20,8 +20,10 @@ for i in $(seq 1 $MAX_WAIT); do
 done
 
 echo "ERROR: IB Gateway not ready on port $PORT after ${MAX_WAIT}s"
-# Use the shared detector. Keep the generic action if the venv is unavailable.
+# executor/ibgateway_health.py is the only home of the diagnosis and its action
+# text. If it cannot run, print a fixed pointer to it rather than a copy of
+# its text, which would drift.
 if ! (cd "$REPO_DIR" && .venv/bin/python -m executor.ibgateway_health --retired-build-action "${LOG_ARGS[@]}"); then
-    echo "HUMAN ACTION: check ibgateway.service and the IB Gateway login on the trader box"
+    echo "HUMAN ACTION: the gateway diagnosis did not run; on the trader box run: cd $REPO_DIR && .venv/bin/python -m executor.ibgateway_health --retired-build-action"
 fi
 exit 1
