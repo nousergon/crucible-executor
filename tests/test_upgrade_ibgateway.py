@@ -31,7 +31,13 @@ _STUBS = {
     "systemctl": """#!/bin/bash
 echo "$*" >> "$STUB_LOG"
 case "$1" in
-  cat) [ "${UNIT_INSTALLED:-1}" = 1 ] ;;
+  cat)
+    if [ "${UNIT_INSTALLED:-1}" = "once" ]; then
+      [ "$(grep -c '^cat ' "$STUB_LOG")" -eq 1 ]
+    else
+      [ "${UNIT_INSTALLED:-1}" = 1 ]
+    fi
+    ;;
   list-units)
     [ "${ENUM_FAIL:-0}" = 0 ] || exit 1
     if [ "${BUSY_DURING_STAGING:-0}" = 1 ] && [ -e "$HOME/ibgateway.new" ]; then
@@ -125,7 +131,7 @@ def _backups(home: Path) -> list[str]:
 
 def test_success_swaps_in_the_new_build_and_keeps_a_backup(box: dict) -> None:
     probe = box["home"].parent / "bin" / "passing-probe"
-    result = _run(box, UPGRADE_IBGW_PYTHON=str(probe))
+    result = _run(box, UPGRADE_IBGW_PYTHON=str(probe), UNIT_INSTALLED="once")
     assert result.returncode == 0, result.stderr
     home = box["home"]
     assert (home / "ibgateway" / "jars" / "jts4launch-1054.jar").exists()

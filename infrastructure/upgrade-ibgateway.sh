@@ -165,13 +165,16 @@ new_build="$(jar_build "$STAGING_DIR")"
 log "staged build $new_build"
 
 # 3. Stop the gateway (a first install may have no unit yet).
+has_unit=0
 if unit_installed; then
+    has_unit=1
     [ -x "$GATEWAY_PYTHON" ] || die "gateway probe interpreter missing: $GATEWAY_PYTHON"
     log "stopping ibgateway.service"
     require_idle_units
     stopped=1
     systemctl stop ibgateway
 else
+    require_idle_units
     log "ibgateway.service is not installed; nothing to stop"
 fi
 
@@ -202,7 +205,7 @@ done
 log "JRE recorded as $jre"
 
 # 8. Start and wait for a read-only API handshake.
-if ! unit_installed; then
+if [ "$has_unit" -eq 0 ]; then
     success=1
     log "build $new_build installed; ibgateway.service is not installed yet: install it (DOCS.md section 7) and start it"
     exit 0
