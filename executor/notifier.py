@@ -22,10 +22,9 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime
-from typing import TypedDict, cast
+from typing import TypedDict
 
 import pytz
-from flow_doctor import FlowDoctor
 from nousergon_lib.flow_doctor_fleet import trade_alert_dedup_key
 from nousergon_lib.logging import get_flow_doctor
 from nousergon_lib.telegram import send_message
@@ -365,14 +364,6 @@ def send_trading_notice(message: str, *, auto_fix: str) -> bool:
     return False
 
 
-def _normalize_flow_doctor_severity(severity: str) -> str:
-    """Map alerts.publish severity strings to flow-doctor notify_on tiers."""
-    normalized = severity.lower()
-    if normalized == "warn":
-        return "warning"
-    return normalized
-
-
 class _DedupOptions(TypedDict, total=False):
     dedup_window_min: int
 
@@ -385,15 +376,10 @@ def publish_ops_alert(
     dedup_key: str | None = None,
     dedup_window_min: int | None = None,
 ) -> bool:
-    """Return whether krepis confirms delivery for the dedup key.
+    """Publish both channels through krepis, which owns the shared receipt.
 
-    A library dedup hit confirms a previous delivery. Flow Doctor routes the
-    Telegram copy independently and cannot confirm the krepis dedup marker.
-    ``dedup_window_min`` overrides ``alerts.publish``'s own dedup window for
-    ``dedup_key``; left as None, the library default applies.
-
-    Migration arc: config#1740 T3 — retire raw ``telegram=True`` fan-out to
-    General; executor flow-doctor.yaml routes by severity to forum topics.
+    A successful SNS or Telegram delivery records the dedup key. A repeat
+    can confirm that receipt without sending either channel again.
     """
     from krepis import alerts
 
@@ -402,32 +388,15 @@ def publish_ops_alert(
         message=message,
         severity=severity,
         source=source,
-        sns=True,
-        telegram=False,
         dedup_key=dedup_key,
-        # The flow-doctor route can still deliver after an SNS failure.
+        sns=True,
+        telegram=True,
+        destination=alerts.DESTINATION_OPERATOR_CHAT,
+        # Callers log or retry when neither channel confirms delivery.
         raise_on_total_failure=False,
         **window,
     )
     delivered = result.sns.ok or result.telegram.ok or result.dedup_skipped
-    fd = cast(FlowDoctor | None, get_flow_doctor())
-    if fd is None:
-        if not delivered:
-            logger.warning("Ops alert delivery unconfirmed (%s)", source)
-        return delivered
-    try:
-        subject = message.split("\n", 1)[0].replace("*", "").strip()
-        if not subject:
-            subject = f"Executor alert [{severity.upper()}]"
-        fd.notify_event(
-            subject,
-            body=message,
-            severity=_normalize_flow_doctor_severity(severity),
-            dedup_key=dedup_key or subject,
-            context={"source": source},
-        )
-    except Exception as exc:
-        logger.warning("flow-doctor notify_event failed for ops alert (%s): %s", source, exc)
     if not delivered:
         logger.warning("Ops alert delivery unconfirmed (%s)", source)
     return delivered
