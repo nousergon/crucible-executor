@@ -20,10 +20,10 @@ for i in $(seq 1 $MAX_WAIT); do
 done
 
 echo "ERROR: IB Gateway not ready on port $PORT after ${MAX_WAIT}s"
-# Prefer the managed interpreter. The same stdlib-only module supplies the
-# generic fallback when the managed environment cannot run the diagnosis.
-module="$REPO_DIR/executor/ibgateway_health.py"
-if ! "$REPO_DIR/.venv/bin/python" "$module" --retired-build-action "${LOG_ARGS[@]}"; then
-    python3 "$module" --generic-action
+# The detector is stdlib-only, so the system interpreter can print the
+# same action if the managed interpreter is unavailable.
+cd "$REPO_DIR"
+if ! .venv/bin/python -m executor.ibgateway_health --retired-build-action "${LOG_ARGS[@]}"; then
+    python3 -m executor.ibgateway_health --retired-build-action "${LOG_ARGS[@]}"
 fi
 exit 1
