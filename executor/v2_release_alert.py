@@ -52,6 +52,7 @@ from zoneinfo import ZoneInfo
 from krepis.telegram import INFORMATIONAL, brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day
 
+from executor.session_schedule import SESSION_OPEN as WINDOW_OPEN
 from executor.v2_market_alert import CONSOLE_URL, ENTRY_WATCH_PREFIX
 from executor.v2_trade_alert import TRADER_ENV, Doc, Store, open_store, read_env_file
 
@@ -59,8 +60,6 @@ logger = logging.getLogger(__name__)
 
 NEW_YORK = ZoneInfo("America/New_York")
 
-#: The session starts at 09:30; its first release can be the same minute.
-WINDOW_OPEN = dt.time(9, 30)
 #: The watchdog's last pass is 16:05 (its ``HARD_STOP_UNTIL``): it catches the
 #: 15:55 expiry releases.
 WINDOW_CLOSE = dt.time(16, 9)

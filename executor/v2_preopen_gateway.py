@@ -1,63 +1,28 @@
-"""Page before the open when IB Gateway's API port is closed (alpha-engine-config-I15808).
-
-The watchdog's timer starts a separate oneshot for this check through
-``Wants=``. The two services run independently, each with its own deadline.
-This service acts from :data:`WINDOW_OPEN` up to the trading session open
-on an NYSE trading day.
-
-**Why this exists.** On 2026-12-17 IB had retired the installed Gateway build
-(IBC: "is no longer supported"), so the gateway never opened its API port. The
-box booted at about 08:15 ET; nothing looked at the port until the 09:30
-session failed on it three times, and no one knew until about 10:30 ET. A
-closed port at 09:00, 45 minutes after boot, is a gateway that will not be up
-at the open, and there is still time to act.
-
-**What it does.** Waits up to :data:`WAIT` for ``127.0.0.1``:
-:data:`~executor.v2_market_alert.PAPER_PORT` to accept a TCP connection (it
-opens and closes the socket; it never speaks the IB API, so it takes no client
-id). Open: nothing to say. Still closed: one ops alert through
-:func:`executor.notifier.publish_ops_alert` (SNS and the ops Telegram topic)
-naming the action. A box that booted less than :data:`BOOT_GRACE` ago is still
-bringing the gateway up, so a closed port then is logged, not paged; the next
-tick looks again.
-
-**Once a day.** A delivered alert writes today's marker under
-:data:`STATE_DIR`; later ticks that day probe once, without waiting, and send
-nothing. An alert that was not delivered writes no marker, so the next
-pre-open tick retries it. The dated ``dedup_key`` also holds back a repeat at
-the alert library.
-
-Every run writes exactly one log line, ``v2 preopen gateway: outcome=...``,
-whose ``ctx`` carries the same fields as JSON (``ALPHA_ENGINE_JSON_LOGS=1``).
-"""
+"""Page on a closed paper API port from the watchdog's pre-open ticks."""
 
 from __future__ import annotations
 
 import datetime as dt
 import logging
+import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
-from pathlib import Path
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from krepis.trading_calendar import is_trading_day
 
 from executor.ibgateway_health import GENERIC_GATEWAY_ACTION, gateway_human_action
 from executor.ibkr import gateway_port_listening
+from executor.session_schedule import NEW_YORK, SESSION_OPEN, WATCHDOG_INTERVAL, WATCHDOG_START
 from executor.v2_market_alert import GATEWAY_UNIT, PAPER_PORT, Runner, booted_at, unit_state
-from executor.v2_release_alert import WINDOW_OPEN as SESSION_OPEN
 
 logger = logging.getLogger(__name__)
 
-NEW_YORK = ZoneInfo("America/New_York")
 HOST = "127.0.0.1"
 
-#: The watchdog's first tick of the day.
-WINDOW_OPEN = dt.time(9, 0)
 #: Let the gateway ride out a service restart inside this check's own deadline.
 WAIT = dt.timedelta(seconds=60)
 POLL = dt.timedelta(seconds=2)
@@ -67,13 +32,11 @@ CONNECT_TIMEOUT_S = 1.0
 BOOT_GRACE = dt.timedelta(minutes=10)
 
 SOURCE = "crucible-executor/executor/v2_preopen_gateway.py"
-STATE_DIR = Path("/home/ec2-user/.local/state/crucible-v2/preopen-gateway")
 
 Outcome = Literal[
     "outside_window",
     "open",
     "booting",
-    "already_alerted",
     "alerted",
     "alert_failed",
 ]
@@ -118,18 +81,21 @@ def wait_for_port(
 
 def in_window(now: dt.datetime) -> bool:
     local = now.astimezone(NEW_YORK)
-    return WINDOW_OPEN <= local.time() < SESSION_OPEN and is_trading_day(local.date())
+    return WATCHDOG_START <= local.time() < SESSION_OPEN and is_trading_day(local.date())
 
 
-def marker(state_dir: Path, day: str) -> Path:
-    return state_dir / f"{day}.alerted"
-
-
-def _mark(path: Path, now: dt.datetime) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(now.astimezone(dt.UTC).isoformat() + "\n")
-    tmp.replace(path)
+def decide(
+    now_after_probe: dt.datetime,
+    boot_time: dt.datetime | None,
+    port_open: bool,
+    last_tick: bool,
+) -> Literal["page", "wait", "ok"]:
+    """Decide using the time at which the probe actually finished."""
+    if port_open:
+        return "ok"
+    if not last_tick and boot_time is not None and now_after_probe - boot_time < BOOT_GRACE:
+        return "wait"
+    return "page"
 
 
 def alert_message(day: str, *, at: str, waited_s: float, gateway_unit: str) -> str:
@@ -144,59 +110,74 @@ def alert_message(day: str, *, at: str, waited_s: float, gateway_unit: str) -> s
 
 
 def _publish(message: str, dedup_key: str) -> bool:
-    from executor.notifier import publish_ops_alert
+    from krepis import alerts
 
-    return publish_ops_alert(message, severity="error", source=SOURCE, dedup_key=dedup_key)
+    # A single publisher owns both channels and the confirmed-delivery marker.
+    result = alerts.publish(
+        message=message,
+        severity="error",
+        source=SOURCE,
+        dedup_key=dedup_key,
+        dedup_window_min=24 * 60,
+        raise_on_total_failure=False,
+    )
+    return result.sns.ok or result.telegram.ok or result.dedup_skipped
+
+
+def _systemctl(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(list(argv), capture_output=True, text=True, timeout=3, check=False)
+
+
+_now_utc = partial(dt.datetime.now, dt.UTC)
+
 
 
 def check(
     *,
-    now: dt.datetime,
+    now: Callable[[], dt.datetime] = _now_utc,
     probe: Probe = _gateway_probe,
     alert: Alert = _publish,
-    run: Runner | None = None,
-    state_dir: Path = STATE_DIR,
+    run: Runner = _systemctl,
     wait: Callable[[Probe], tuple[bool, float]] = wait_for_port,
 ) -> Result:
-    """One pre-open check. Never raises for a closed port or a failed alert."""
-    local = now.astimezone(NEW_YORK)
-    day = local.date().isoformat()
-    if not in_window(now):
+    """Check on an existing watchdog tick, with no local delivery state."""
+    start = now().astimezone(NEW_YORK)
+    day = start.date().isoformat()
+    if not in_window(start):
         return Result("outside_window", day)
-    done = marker(state_dir, day)
-    if done.exists():
-        is_open = probe()
-        return Result("open" if is_open else "already_alerted", day)
+    last_tick = start >= dt.datetime.combine(start.date(), SESSION_OPEN, NEW_YORK) - WATCHDOG_INTERVAL
     is_open, waited = wait(probe)
-    if is_open:
+    observed_at = now().astimezone(NEW_YORK)
+    booted = None
+    if not is_open and not last_tick:
+        try:
+            booted = booted_at(run)
+        except (OSError, subprocess.TimeoutExpired):
+            logger.debug("Unable to read systemd boot time", exc_info=True)
+    decision = decide(observed_at, booted, is_open, last_tick)
+    if decision == "ok":
         return Result("open", day, waited_s=round(waited, 1))
-    gw = unit_state(GATEWAY_UNIT) if run is None else unit_state(GATEWAY_UNIT, run)
-    gateway = f"{gw.active}/{gw.result}"
-    booted = booted_at() if run is None else booted_at(run)
-    if booted is not None and now - booted < BOOT_GRACE:
-        return Result(
-            "booting",
-            day,
-            waited_s=round(waited, 1),
-            gateway_unit=gateway,
-            detail=f"booted {int((now - booted).total_seconds())} s ago",
-        )
-    text = alert_message(day, at=f"{local:%H:%M}", waited_s=waited, gateway_unit=gateway)
+    if decision == "wait":
+        return Result("booting", day, waited_s=round(waited, 1))
+
+    try:
+        state = unit_state(GATEWAY_UNIT, run)
+        gateway = f"{state.active}/{state.result}"
+    except (OSError, subprocess.TimeoutExpired):
+        gateway = "unknown"
+    text = alert_message(day, at=f"{observed_at:%H:%M}", waited_s=waited, gateway_unit=gateway)
+    detail = ""
     try:
         delivered = alert(text, f"preopen-gateway-port-closed-{day}")
-        detail = "no channel confirmed delivery"
+        if not delivered:
+            detail = "no channel confirmed delivery"
     except Exception as exc:  # noqa: BLE001 -- the next tick retries
         delivered = False
         detail = f"{type(exc).__name__}: {exc}"[:200]
-    if not delivered:
-        return Result("alert_failed", day, waited_s=round(waited, 1), gateway_unit=gateway, detail=detail)
-    try:
-        _mark(done, now)
-    except OSError as exc:
-        # The alert went out; a repeat on the next tick is the cost, and the
-        # dated dedup_key holds it back at the alert library.
-        return Result("alerted", day, waited_s=round(waited, 1), gateway_unit=gateway, detail=f"marker: {exc}"[:200])
-    return Result("alerted", day, waited_s=round(waited, 1), gateway_unit=gateway)
+    return Result(
+        "alerted" if delivered else "alert_failed", day,
+        waited_s=round(waited, 1), gateway_unit=gateway, detail=detail,
+    )
 
 
 def log_result(result: Result) -> None:
@@ -207,14 +188,13 @@ def log_result(result: Result) -> None:
     level = {
         "alert_failed": logging.ERROR,
         "alerted": logging.WARNING,
-        "already_alerted": logging.WARNING,
         "booting": logging.WARNING,
     }.get(result.outcome, logging.INFO)
     fields = " ".join(f"{k}={v}" for k, v in asdict(result).items() if v not in ("", None))
     logger.log(level, "v2 preopen gateway: %s", fields, extra={"ctx": asdict(result)})
 
 
-def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     """``python -m executor.v2_preopen_gateway``; takes no arguments.
 
     Exits 1 when an alert was due and delivery was unconfirmed.
@@ -223,12 +203,12 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
     if args:
         print(f"usage: v2_preopen_gateway (no arguments); got {args!r}", file=sys.stderr)
         return 2
-    result = check(now=now or dt.datetime.now(dt.UTC))
+    result = check()
     log_result(result)
     return 1 if result.outcome == "alert_failed" else 0
 
 
-__all__ = ["Result", "check", "main", "wait_for_port"]
+__all__ = ["Result", "check", "decide", "main", "wait_for_port"]
 
 
 if __name__ == "__main__":

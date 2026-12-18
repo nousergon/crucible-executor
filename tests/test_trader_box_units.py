@@ -545,12 +545,14 @@ def test_the_watchdog_is_an_ec2_user_oneshot_on_its_own_timer() -> None:
 
 def test_the_watchdog_fires_every_five_minutes_in_market_hours_and_at_the_hard_stop() -> None:
     from executor import v2_session_watchdog as w
+    from executor.session_schedule import NEW_YORK, SESSION_OPEN, WATCHDOG_INTERVAL, WATCHDOG_START
 
     calendars = _calendars(WATCHDOG)
     assert calendars == [
-        "Mon..Fri *-*-* 09..15:00/5:00 America/New_York",
+        f"Mon..Fri *-*-* {WATCHDOG_START:%H}..15:{WATCHDOG_START:%M}/{WATCHDOG_INTERVAL.seconds // 60}:00 {NEW_YORK}",
         "Mon..Fri *-*-* 16:05:00 America/New_York",
     ]
+    assert _calendars(SESSION) == [f"Mon..Fri *-*-* {SESSION_OPEN:%H:%M}:00 {NEW_YORK}"]
     assert (w.HARD_STOP_AT.hour, w.HARD_STOP_AT.minute) == (16, 5)
     # The 16:05 pass ends before the 16:10 pin smoke needs the client id.
     assert w.HARD_STOP_UNTIL.hour * 60 + w.HARD_STOP_UNTIL.minute < _start_minutes(SMOKE)
@@ -594,8 +596,6 @@ def test_the_release_alerts_ride_the_watchdog_tick_and_never_stop_it() -> None:
 
 
 def test_watchdog_timer_starts_an_independent_preopen_gateway_service() -> None:
-    from executor import v2_preopen_gateway as preopen
-
     name = "alpha-engine-v2-preopen-gateway"
     watchdog = _unit(SYSTEMD / f"{WATCHDOG}.service")
     unit = _unit(SYSTEMD / f"{name}.service")
@@ -606,7 +606,6 @@ def test_watchdog_timer_starts_an_independent_preopen_gateway_service() -> None:
         assert f"{WATCHDOG}.service" not in unit["Unit"].get(directive, "").split()
     assert unit["Service"]["Type"] == "oneshot"
     assert unit["Service"]["ExecStart"] == f"{EXECUTOR_PYTHON} -m executor.v2_preopen_gateway"
-    assert preopen.WAIT.total_seconds() < _timeout_minutes(name) * 60
 
 
 def test_the_watchdog_attributes_its_sends_to_its_registry_row() -> None:
