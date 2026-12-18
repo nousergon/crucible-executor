@@ -27,7 +27,7 @@ Description=Restart a dead or stalled v2 trading session the same day (alpha-eng
 OnFailure=alpha-engine-trader-failed@%n.service
 # Start the independent check in the timer's transaction. It has no ordering
 # or requirement dependency on the watchdog, so either service may fail alone.
-Wants=alpha-engine-v2-preopen-gateway.service
+Wants=alpha-engine-v2-preopen-gateway@tick.service
 
 [Service]
 # oneshot: the only type that allows more than one ExecStart=; they run in order.

@@ -1,18 +1,27 @@
-"""New York time boundaries shared by the trader and watchdog timers.
-
-The one home for these values in Python. The systemd timers are static unit
-files the deploy installs as written, so they cannot import this module:
-``alpha-engine-v2-session-watchdog.timer`` repeats WATCHDOG_START and
-WATCHDOG_INTERVAL and ``alpha-engine-trader-session.timer`` repeats
-SESSION_OPEN. ``tests/test_trader_box_units.py``
-(``test_the_watchdog_fires_every_five_minutes_in_market_hours_and_at_the_hard_stop``)
-reads both timers and fails when either drifts from this module.
-"""
+"""Read the New York clock and cadence from the managed systemd timers."""
 
 import datetime as dt
+import re
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 NEW_YORK = ZoneInfo("America/New_York")
-WATCHDOG_START = dt.time(9)
-WATCHDOG_INTERVAL = dt.timedelta(minutes=5)
-SESSION_OPEN = dt.time(9, 30)
+_UNITS = Path(__file__).resolve().parents[1] / "infrastructure" / "systemd"
+
+
+def read_schedule(units: Path = _UNITS) -> tuple[dt.time, dt.time, dt.timedelta]:
+    """Read the open and the repeating watchdog calendar (skip its hard-stop tick)."""
+    session = (units / "alpha-engine-trader-session.timer").read_text(encoding="utf-8")
+    watchdog = (units / "alpha-engine-v2-session-watchdog.timer").read_text(encoding="utf-8")
+    calendar = rf"^OnCalendar=Mon\.\.Fri \*-\*-\* {{clock}} {re.escape(str(NEW_YORK))}$"
+    opens = re.findall(calendar.format(clock=r"(\d\d:\d\d:\d\d)"), session, re.M)
+    ticks = re.findall(calendar.format(clock=r"(\d\d)\.\.\d\d:(\d\d)/(\d+):(\d\d)"), watchdog, re.M)
+    if len(opens) != 1 or len(ticks) != 1:
+        raise ValueError("expected one session-open calendar and one repeating watchdog calendar")
+    hour, minute, interval, second = map(int, ticks[0])
+    if not 1 <= interval <= 59:
+        raise ValueError(f"invalid watchdog interval: {interval} minutes")
+    return dt.time.fromisoformat(opens[0]), dt.time(hour, minute, second), dt.timedelta(minutes=interval)
+
+
+SESSION_OPEN, WATCHDOG_START, WATCHDOG_INTERVAL = read_schedule()

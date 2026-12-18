@@ -1,13 +1,13 @@
 [Unit]
-Description=Check IB Gateway before the market opens (alpha-engine-config-I15808)
+Description=Check IB Gateway API port (%i) (alpha-engine-config-I15808)
 
 [Service]
 Type=oneshot
 User=ec2-user
 WorkingDirectory=/home/ec2-user/alpha-engine
-ExecStart=/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_preopen_gateway
+ExecStart=/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_preopen_gateway %i
 # Budget: up to 60 s waiting for the port, then a publish and, on the tick at
-# the open, one retry 5 s later. Ticks are 5 minutes apart.
+# the open or after a late boot, one retry 5 s later.
 TimeoutStartSec=3min
 StandardOutput=journal
 StandardError=journal

@@ -13,7 +13,7 @@ import pytest
 
 from executor import ibgateway_health, notifier
 from executor import v2_preopen_gateway as g
-from executor.session_schedule import NEW_YORK
+from executor.session_schedule import NEW_YORK, read_schedule
 
 DAY = dt.date(2026, 12, 17)
 
@@ -153,7 +153,7 @@ def test_page_logs_one_result_and_exits_failed_only_when_unconfirmed(
     outcome: g.Outcome, status: int, log_level: int,
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(g, "check", lambda: g.Result(outcome, DAY.isoformat()))
+    monkeypatch.setattr(g, "check", lambda **_kwargs: g.Result(outcome, DAY.isoformat()))
     assert g.main([]) == status
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == log_level
@@ -162,3 +162,41 @@ def test_page_logs_one_result_and_exits_failed_only_when_unconfirmed(
 
 def test_main_takes_no_arguments() -> None:
     assert g.main(["--now"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("now", "port_open", "expected"),
+    [
+        (_at(33), False, "outside_window"),
+        (_at(42), False, "alerted"),
+        (_at(42), True, "open"),
+        (_at(42).replace(hour=16), False, "outside_window"),
+        (_at(42).replace(day=25), False, "outside_window"),
+    ],
+)
+def test_the_boot_timer_checks_once_after_the_open_on_a_live_session_day(
+    now: dt.datetime, port_open: bool, expected: g.Outcome,
+) -> None:
+    send = Mock(return_value=True)
+    wait = Mock(return_value=(port_open, 60.0))
+    result = g.check(boot_catchup=True, now=lambda: now, wait=wait, alert=send, run=_box)
+    assert result.outcome == expected
+    assert wait.call_count == (expected != "outside_window")
+    if expected == "alerted":
+        send.assert_called_once()
+        message, key = send.call_args.args
+        assert "after a late boot" in message
+        assert key == f"preopen-gateway-port-closed-{DAY}"
+    else:
+        send.assert_not_called()
+
+
+def test_calendar_changes_drive_the_open_and_watchdog_interval(tmp_path: Path) -> None:
+    (tmp_path / "alpha-engine-trader-session.timer").write_text(
+        "[Timer]\nOnCalendar=Mon..Fri *-*-* 09:42:00 America/New_York\n"
+    )
+    (tmp_path / "alpha-engine-v2-session-watchdog.timer").write_text(
+        "[Timer]\nOnCalendar=Mon..Fri *-*-* 08..15:07/3:00 America/New_York\n"
+        "OnCalendar=Mon..Fri *-*-* 16:05:00 America/New_York\n"
+    )
+    assert read_schedule(tmp_path) == (dt.time(9, 42), dt.time(8, 7), dt.timedelta(minutes=3))

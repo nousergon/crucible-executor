@@ -1,13 +1,8 @@
-"""Page on a closed paper API port from the watchdog's pre-open ticks.
+"""Page on a closed paper API port before the open or after a same-day late boot.
 
-The watchdog timer fires every :data:`WATCHDOG_INTERVAL` from
-:data:`WATCHDOG_START`, and each tick starts this oneshot. Its window runs to
-one interval past :data:`SESSION_OPEN`, so the tick at the open is the final
-one. That final tick is the catch-up: a box whose timer activates after the
-last pre-open tick (a late boot at 09:26) still gets one probe at the open,
-with no boot grace, and pages when the port is closed. The publisher's dated
-key means a page already delivered today is not repeated. A final tick whose
-send is unconfirmed retries once before it gives up.
+The watchdog starts this check through the tick at the session open. A boot
+timer checks once if the regular check window has passed and the trading
+session is still open. Both use the same dated key.
 """
 
 from __future__ import annotations
@@ -22,7 +17,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from typing import Literal
 
-from krepis.trading_calendar import is_trading_day
+from krepis.trading_calendar import is_trading_day, session_close_et
 
 from executor.ibgateway_health import GENERIC_GATEWAY_ACTION, gateway_human_action
 from executor.ibkr import gateway_port_listening
@@ -97,11 +92,16 @@ def _at(day: dt.date, time_of_day: dt.time) -> dt.datetime:
     return dt.datetime.combine(day, time_of_day, NEW_YORK)
 
 
-def in_window(now: dt.datetime) -> bool:
-    """A tick from the first pre-open tick through the tick at the open."""
+def in_window(now: dt.datetime, *, boot_catchup: bool = False) -> bool:
+    """The regular window and the boot-only window are disjoint."""
     local = now.astimezone(NEW_YORK)
-    end = _at(local.date(), SESSION_OPEN) + WATCHDOG_INTERVAL
-    return _at(local.date(), WATCHDOG_START) <= local < end and is_trading_day(local.date())
+    day = local.date()
+    if not is_trading_day(day):
+        return False
+    end = _at(day, SESSION_OPEN) + WATCHDOG_INTERVAL
+    if boot_catchup:
+        return end <= local < _at(day, session_close_et(day))
+    return _at(day, WATCHDOG_START) <= local < end
 
 
 def is_final_tick(now: dt.datetime) -> bool:
@@ -124,13 +124,20 @@ def decide(
     return "page"
 
 
-def alert_message(day: str, *, at: str, waited_s: float, gateway_unit: str) -> str:
+def alert_message(
+    day: str, *, at: str, waited_s: float, gateway_unit: str, boot_catchup: bool,
+) -> str:
     action = gateway_human_action(GENERIC_GATEWAY_ACTION)
+    timing = "after a late boot" if boot_catchup else "before the open"
+    impact = (
+        "The running session or its watchdog may need to reconnect."
+        if boot_catchup
+        else f"The {SESSION_OPEN:%H:%M} v2 trader session will fail if this port stays closed."
+    )
     return (
-        f"*IB Gateway API port closed before the open — {day}*\n"
+        f"*IB Gateway API port closed {timing} — {day}*\n"
         f"{HOST}:{PAPER_PORT} accepted no connection for {waited_s:.0f} s at {at} ET; "
-        f"{GATEWAY_UNIT} is {gateway_unit}. The {SESSION_OPEN:%H:%M} v2 trader session connects "
-        "to this port and will fail at the open if it stays closed.\n"
+        f"{GATEWAY_UNIT} is {gateway_unit}. {impact}\n"
         + action
     )
 
@@ -162,6 +169,7 @@ def _send(alert: Alert, text: str, key: str) -> tuple[bool, str]:
 
 def check(
     *,
+    boot_catchup: bool = False,
     now: Callable[[], dt.datetime] = _now_utc,
     probe: Probe = _gateway_probe,
     alert: Alert = _publish,
@@ -169,10 +177,10 @@ def check(
     wait: Callable[[Probe], tuple[bool, float]] = wait_for_port,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Result:
-    """Check on an existing watchdog tick, with no local delivery state."""
+    """Check on a watchdog tick or once after a late boot."""
     start = now().astimezone(NEW_YORK)
     day = start.date().isoformat()
-    if not in_window(start):
+    if not in_window(start, boot_catchup=boot_catchup):
         return Result("outside_window", day)
     last_tick = is_final_tick(start)
     is_open, waited = wait(probe)
@@ -194,7 +202,10 @@ def check(
         gateway = f"{state.active}/{state.result}"
     except (OSError, subprocess.TimeoutExpired):
         gateway = "unknown"
-    text = alert_message(day, at=f"{observed_at:%H:%M}", waited_s=waited, gateway_unit=gateway)
+    text = alert_message(
+        day, at=f"{observed_at:%H:%M}", waited_s=waited, gateway_unit=gateway,
+        boot_catchup=boot_catchup,
+    )
     key = f"preopen-gateway-port-closed-{day}"
     delivered, detail = _send(alert, text, key)
     if not delivered and last_tick:
@@ -222,15 +233,15 @@ def log_result(result: Result) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """``python -m executor.v2_preopen_gateway``; takes no arguments.
+    """Check on a watchdog tick, or pass boot for the one-shot boot timer.
 
     Exits 1 when an alert was due and delivery was unconfirmed.
     """
     args = list(sys.argv[1:] if argv is None else argv)
-    if args:
-        print(f"usage: v2_preopen_gateway (no arguments); got {args!r}", file=sys.stderr)
+    if args not in ([], ["tick"], ["boot"]):
+        print(f"usage: v2_preopen_gateway [tick|boot]; got {args!r}", file=sys.stderr)
         return 2
-    result = check()
+    result = check(boot_catchup=args == ["boot"])
     log_result(result)
     return 1 if result.outcome == "alert_failed" else 0
 

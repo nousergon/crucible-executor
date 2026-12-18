@@ -598,14 +598,18 @@ def test_the_release_alerts_ride_the_watchdog_tick_and_never_stop_it() -> None:
 def test_watchdog_timer_starts_an_independent_preopen_gateway_service() -> None:
     name = "alpha-engine-v2-preopen-gateway"
     watchdog = _unit(SYSTEMD / f"{WATCHDOG}.service")
-    unit = _unit(SYSTEMD / f"{name}.service")
+    unit = _unit(SYSTEMD / f"{name}@.service")
+    boot = _unit(SYSTEMD / f"{name}.timer")
+    assert boot["Timer"]["Unit"] == f"{name}@boot.service"
+    assert boot["Timer"]["OnBootSec"] == "10min"
+    assert boot["Install"]["WantedBy"] == "timers.target"
     assert _unit(SYSTEMD / f"{WATCHDOG}.timer")["Timer"]["Unit"] == f"{WATCHDOG}.service"
-    assert f"{name}.service" in watchdog["Unit"]["Wants"].split()
-    assert f"{name}.service" not in watchdog["Unit"].get("Requires", "").split()
+    assert f"{name}@tick.service" in watchdog["Unit"]["Wants"].split()
+    assert f"{name}@tick.service" not in watchdog["Unit"].get("Requires", "").split()
     for directive in ("After", "Requires", "Requisite", "BindsTo"):
         assert f"{WATCHDOG}.service" not in unit["Unit"].get(directive, "").split()
     assert unit["Service"]["Type"] == "oneshot"
-    assert unit["Service"]["ExecStart"] == f"{EXECUTOR_PYTHON} -m executor.v2_preopen_gateway"
+    assert unit["Service"]["ExecStart"] == f"{EXECUTOR_PYTHON} -m executor.v2_preopen_gateway %i"
 
 
 def test_the_watchdog_attributes_its_sends_to_its_registry_row() -> None:

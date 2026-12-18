@@ -1,0 +1,11 @@
+[Unit]
+Description=Catch up the IB Gateway port check after a same-day late boot
+
+[Timer]
+# Let the gateway start before testing the port.
+OnBootSec=10min
+AccuracySec=10s
+Unit=alpha-engine-v2-preopen-gateway@boot.service
+
+[Install]
+WantedBy=timers.target
