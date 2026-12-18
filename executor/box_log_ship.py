@@ -210,7 +210,11 @@ def _default_config() -> Mapping[str, object]:
     return cast(Mapping[str, object], config_loader.load_config())  # pyright: ignore[reportUnknownMemberType]
 
 
-WARMUP_DUE = dt.time(9, 20)
+WARMUP_DUE = dt.time.fromisoformat(
+    (Path(__file__).resolve().parents[1] / "infrastructure" / "trader-warmup-deadline")
+    .read_text(encoding="ascii")
+    .strip()
+)
 WARMUP_REPORT = "trader-warmup.latest.json"
 _WARMUP_COMPLETE = b": trader-warmup status=complete"
 
@@ -226,7 +230,7 @@ def _warmup_report(now: dt.datetime, completed: bool) -> bytes:
             "summary": (
                 "Pinned build and import check completed."
                 if completed
-                else "No warm-up completion by 09:20 ET. Check the timer and service journal. "
+                else f"No warm-up completion by {WARMUP_DUE:%H:%M} ET. Check the timer and service journal. "
                 "The 09:30 ET session retries provisioning and the pinned build."
             ),
         }

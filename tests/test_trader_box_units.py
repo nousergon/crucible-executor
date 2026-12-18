@@ -28,6 +28,7 @@ ROOT = Path(__file__).parent.parent
 SYSTEMD = ROOT / "infrastructure" / "systemd"
 PROVISION = ROOT / "infrastructure" / "trader-provision.sh"
 BOOT_PULL = ROOT / "infrastructure" / "boot-pull.sh"
+WARMUP_DEADLINE = ROOT / "infrastructure" / "trader-warmup-deadline"
 LAUNCHER = ROOT / "infrastructure" / "trader-session-start.sh"
 SHARED_STARTUP = {"alpha-engine-trader-session", "alpha-engine-trader-warmup"}
 
@@ -150,7 +151,9 @@ def test_the_timer_fires_in_new_york_time_inside_the_boxs_up_window(stem: str) -
     assert (8, 30) <= (hour, minute) <= (16, 50)
 
 
-def _run_warmup(tmp_path: Path, clock: str, provision: str, pinned_body: str) -> subprocess.CompletedProcess[bytes]:
+def _run_warmup(
+    tmp_path: Path, clock: str, provision: str, pinned_body: str, *, deadline: str | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     """Run the launcher's warm-up with a stub New York clock, provisioning and pinned run."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -159,6 +162,7 @@ def _run_warmup(tmp_path: Path, clock: str, provision: str, pinned_body: str) ->
     date.chmod(0o755)
     launcher = tmp_path / LAUNCHER.name
     launcher.write_bytes(LAUNCHER.read_bytes())
+    (tmp_path / WARMUP_DEADLINE.name).write_text(deadline or WARMUP_DEADLINE.read_text())
     pinned = tmp_path / "crucible-trader" / "scripts" / "trader_pinned.sh"
     pinned.parent.mkdir(parents=True)
     (tmp_path / PROVISION.name).write_text(provision)
@@ -184,12 +188,17 @@ def _trace(tmp_path: Path) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize(
-    ("clock", "expected"),
-    [("091951", ("provisioned", "session_warmup")), ("093000", ())],
+    ("clock", "deadline", "expected"),
+    [
+        ("091951", None, ("provisioned", "session_warmup")),
+        ("093000", None, ()),
+        ("091951", "09:19\n", ()),
+    ],
 )
 def test_late_warmup_bounds_both_startup_phases_by_one_elapsed_deadline(
     tmp_path: Path,
     clock: str,
+    deadline: str | None,
     expected: tuple[str, ...],
 ) -> None:
     """A delayed launch gets only the time remaining before the cutoff.
@@ -197,12 +206,13 @@ def test_late_warmup_bounds_both_startup_phases_by_one_elapsed_deadline(
     At 09:19:51 four seconds remain: provisioning (2 s) finishes, the pinned
     run (3 s) is cut off, and the whole warm-up group dies by SIGKILL, so the
     launcher exits 128 + 9 and nothing it started writes after the deadline.
-    At 09:30 the window is closed and nothing runs."""
+    Moving the completion deadline to 09:19 closes the window before that launch."""
     result = _run_warmup(
         tmp_path,
         clock,
         'sleep 2; echo provisioned >> "$TRACE"\n',
         'echo "$1" >> "$TRACE"; sleep 3; echo escaped >> "$TRACE"\n',
+        deadline=deadline,
     )
     assert result.returncode == (128 + 9 if expected else 0), result.stderr
     assert _trace(tmp_path) == expected

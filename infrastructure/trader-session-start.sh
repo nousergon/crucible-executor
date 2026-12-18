@@ -4,18 +4,24 @@ set -euo pipefail
 
 mode="${1:-}"
 if [[ "$mode" == warmup ]]; then
-    # Give a delayed calendar job only the time left before 09:20 ET.
-    # Leave five seconds for dispatch and systemd's cgroup cleanup.
+    # The log shipper reads the same completion deadline. Reserve five
+    # seconds inside it for dispatch and systemd's cgroup cleanup.
+    due=$(<"${BASH_SOURCE[0]%/*}/trader-warmup-deadline")
+    if [[ ! "$due" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+        echo "trader-warmup: invalid completion deadline" >&2
+        exit 2
+    fi
+    cutoff=$((10#${due:0:2} * 3600 + 10#${due:3:2} * 60 - 5))
     stamp=$(TZ=America/New_York date '+%u %H%M%S %Z')
     read -r weekday clock zone <<< "$stamp"
     if [[ ! "$weekday" =~ ^[1-7]$ || ! "$clock" =~ ^[0-9]{6}$ || ! "$zone" =~ ^(EST|EDT)$ ]]; then
         echo "trader-warmup: could not read the New York clock" >&2
         exit 2
     fi
-    elapsed=$((10#${clock:0:2} * 3600 + 10#${clock:2:2} * 60 + 10#${clock:4:2} - 9 * 3600))
-    remaining=$((19 * 60 + 55 - elapsed))
-    if (( weekday > 5 || elapsed < 0 || remaining <= 0 )); then
-        echo "trader-warmup status=skipped outside the 09:00–09:20 ET window"
+    now=$((10#${clock:0:2} * 3600 + 10#${clock:2:2} * 60 + 10#${clock:4:2}))
+    remaining=$((cutoff - now))
+    if (( weekday > 5 || now < 9 * 3600 || remaining <= 0 )); then
+        echo "trader-warmup status=skipped outside the 09:00–${due} ET window"
         exit 0
     fi
     # The warm-up runs as its own process group, and at the deadline one SIGKILL
@@ -31,7 +37,7 @@ if [[ "$mode" == warmup ]]; then
     wait -n "$warmup" "$deadline" || true
     if kill -0 "$warmup" 2>/dev/null; then
         kill -KILL -- "-$warmup" 2>/dev/null || true
-        echo "trader-warmup status=killed at the 09:19:55 ET deadline" >&2
+        echo "trader-warmup status=killed before the ${due} ET completion deadline" >&2
     else
         kill "$deadline" 2>/dev/null || true
     fi
