@@ -24,16 +24,10 @@ Description=Restart a dead or stalled v2 trading session the same day (alpha-eng
 # stops the watchdog and a failing watchdog never holds up an alert; an alert
 # it could not deliver is retried on the next tick. Its sends are attributed
 # to this unit's registry row (same notify-silent trading-day disposition).
-#
-# The same tick's pre-open passes (09:00-09:25 ET, when the two above have
-# nothing to do yet) also look for a dead or retired IB Gateway
-# (alpha-engine-config-I15808; on 2026-12-17 the port was closed from boot and
-# no one knew until about 10:30): executor.v2_preopen_gateway waits up to 60 s
-# for 127.0.0.1:4002 and, if it stays closed, sends one ops alert (SNS and the
-# ops topic) a day naming the action. It runs LAST and `-`-prefixed, so it
-# never stops or delays the watchdog or the release alerts; outside 09:00-09:30
-# it returns at once.
 OnFailure=alpha-engine-trader-failed@%n.service
+# Start the independent check in the timer's transaction. It has no ordering
+# or requirement dependency on the watchdog, so either service may fail alone.
+Wants=alpha-engine-v2-preopen-gateway.service
 
 [Service]
 # oneshot: the only type that allows more than one ExecStart=; they run in order.
@@ -45,7 +39,6 @@ User=ec2-user
 WorkingDirectory=/home/ec2-user/alpha-engine
 ExecStart=-/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_release_alert
 ExecStart=/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_session_watchdog
-ExecStart=-/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_preopen_gateway
 TimeoutStartSec=3min
 StandardOutput=journal
 StandardError=journal

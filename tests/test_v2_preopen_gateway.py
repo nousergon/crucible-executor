@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-import socket
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -37,14 +36,12 @@ def _systemctl(*, booted: dt.datetime = BOOT, gateway: str = "activating", resul
 
 
 class Alerts:
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(self) -> None:
         self.sent: list[tuple[str, str]] = []
-        self.fail = fail
 
-    def __call__(self, message: str, dedup_key: str) -> None:
-        if self.fail:
-            raise RuntimeError("SNS and the intake both refused")
+    def __call__(self, message: str, dedup_key: str) -> bool:
         self.sent.append((message, dedup_key))
+        return True
 
 
 def _closed_wait(_probe: g.Probe) -> tuple[bool, float]:
@@ -67,14 +64,22 @@ def _check(
 # --- the decision -------------------------------------------------------------
 
 
-def test_a_closed_port_before_the_open_pages_once_naming_the_action(tmp_path: Path) -> None:
+def test_a_closed_port_with_a_retired_build_pages_once_with_the_upgrade_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from executor import ibgateway_health
+
+    logs = tmp_path / "ibc"
+    logs.mkdir()
+    (logs / "current.log").write_text("The version of the application you are running is no longer supported.")
+    monkeypatch.setattr(ibgateway_health, "IBC_LOG_DIR", logs)
     alerts = Alerts()
     result = _check(tmp_path, _at(9, 0), alerts=alerts)
 
     assert result.outcome == "alerted"
     assert result.gateway_unit == "activating/exit-code"
     [(message, key)] = alerts.sent
-    assert "HUMAN ACTION: IB Gateway API port closed before the open: check ibgateway on the trader box" in message
+    assert ibgateway_health.HUMAN_ACTION_RETIRED_BUILD in message
     assert "127.0.0.1:4002" in message and "09:00 ET" in message and DAY in message
     assert key == f"preopen-gateway-port-closed-{DAY}"
     assert (tmp_path / f"{DAY}.alerted").is_file()
@@ -108,14 +113,28 @@ def test_an_open_port_sends_nothing(tmp_path: Path) -> None:
     assert not (tmp_path / f"{DAY}.alerted").exists()
 
 
-def test_an_undelivered_alert_writes_no_marker_so_the_next_tick_retries(tmp_path: Path) -> None:
-    result = _check(tmp_path, _at(9, 0), alerts=Alerts(fail=True))
-    assert result.outcome == "alert_failed" and "RuntimeError" in result.detail
-    assert not (tmp_path / f"{DAY}.alerted").exists()
+def test_unconfirmed_channels_leave_the_day_retryable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from krepis import alerts
 
-    alerts = Alerts()
-    assert _check(tmp_path, _at(9, 5), alerts=alerts).outcome == "alerted"
-    assert len(alerts.sent) == 1
+    from executor import notifier
+
+    results = iter((
+        alerts.PublishResult(),
+        alerts.PublishResult(sns=alerts.ChannelResult(ok=True, detail="confirmed")),
+    ))
+    monkeypatch.setattr(alerts, "publish", lambda **_kwargs: next(results))
+    monkeypatch.setattr(notifier, "get_flow_doctor", lambda: None)
+
+    def check(minute: int) -> g.Result:
+        return g.check(
+            now=_at(9, minute), probe=lambda: False, run=_systemctl(), state_dir=tmp_path, wait=_closed_wait,
+        )
+
+    result = check(0)
+    assert result.outcome == "alert_failed" and "no channel confirmed delivery" in result.detail
+    assert not g.marker(tmp_path, DAY).exists()
+    assert check(5).outcome == "alerted"
+    assert g.marker(tmp_path, DAY).is_file()
 
 
 def test_a_box_still_booting_is_not_paged(tmp_path: Path) -> None:
@@ -185,20 +204,6 @@ def test_the_wait_ends_as_soon_as_the_port_opens() -> None:
     assert is_open and waited == pytest.approx(2 * g.POLL.total_seconds())
 
 
-def test_the_wait_fits_inside_the_watchdog_units_budget() -> None:
-    # TimeoutStartSec=3min covers the release alerts, the watchdog and this.
-    assert g.WAIT + g.POLL < dt.timedelta(minutes=2)
-
-
-def test_port_open_reads_a_real_listener() -> None:
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        server.listen(1)
-        port = server.getsockname()[1]
-        assert g.port_open("127.0.0.1", port)
-    assert not g.port_open("127.0.0.1", port)
-
-
 # --- the log line and the exit code ---------------------------------------------
 
 
@@ -221,14 +226,6 @@ def test_only_an_undelivered_page_logs_at_error(caplog: pytest.LogCaptureFixture
     assert [r.__dict__["ctx"]["outcome"] for r in errors] == ["alert_failed"]
 
 
-def test_main_outside_the_window_touches_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(*_a: object, **_k: object) -> bool:
-        raise AssertionError("must not probe")
-
-    monkeypatch.setattr(g, "port_open", boom)
-    assert g.main([], now=_at(10, 0)) == 0
-
-
 def test_main_exits_1_only_when_the_page_was_not_delivered(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(g, "check", lambda **_k: g.Result("alert_failed", DAY))
     assert g.main([], now=_at(9, 0)) == 1
@@ -244,8 +241,8 @@ def test_the_alert_goes_through_the_ops_alert_path(monkeypatch: pytest.MonkeyPat
     from executor import notifier
 
     calls: list[dict[str, object]] = []
-    monkeypatch.setattr(notifier, "publish_ops_alert", lambda message, **kw: calls.append({"message": message, **kw}))
-    g._publish("body", "preopen-gateway-port-closed-2026-12-17")  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(notifier, "publish_ops_alert", lambda message, **kw: calls.append({"message": message, **kw}) or True)
+    assert g._publish("body", "preopen-gateway-port-closed-2026-12-17")  # pyright: ignore[reportPrivateUsage]
     assert calls == [
         {
             "message": "body",

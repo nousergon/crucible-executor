@@ -1,11 +1,9 @@
 """Page before the open when IB Gateway's API port is closed (alpha-engine-config-I15808).
 
-Run every five minutes by ``alpha-engine-v2-session-watchdog.service`` (its
-last, ``-``-prefixed ``ExecStart=``, so this module failing or waiting never
-stops or delays the watchdog or the release alerts), not by a timer of its own.
-It acts only on the watchdog's pre-open ticks, :data:`WINDOW_OPEN` (09:00) to
-just before :data:`WINDOW_CLOSE` (09:30) New York time on an NYSE trading day,
-when the watchdog and the release alerts have nothing to do yet.
+The watchdog's timer starts a separate oneshot for this check through
+``Wants=``. The two services run independently, each with its own deadline.
+This service acts from :data:`WINDOW_OPEN` up to the trading session open
+on an NYSE trading day.
 
 **Why this exists.** On 2026-12-17 IB had retired the installed Gateway build
 (IBC: "is no longer supported"), so the gateway never opened its API port. The
@@ -37,18 +35,21 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-import socket
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 from krepis.trading_calendar import is_trading_day
 
+from executor.ibgateway_health import GENERIC_GATEWAY_ACTION, gateway_human_action
+from executor.ibkr import gateway_port_listening
 from executor.v2_market_alert import GATEWAY_UNIT, PAPER_PORT, Runner, booted_at, unit_state
+from executor.v2_release_alert import WINDOW_OPEN as SESSION_OPEN
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +58,7 @@ HOST = "127.0.0.1"
 
 #: The watchdog's first tick of the day.
 WINDOW_OPEN = dt.time(9, 0)
-#: The session timer fires here; from then on the session itself, its failure
-#: page and the 09:40 open notice report the gateway.
-WINDOW_CLOSE = dt.time(9, 30)
-#: The bounded wait: long enough to ride out ibgateway.service's 30 s restart,
-#: short enough to end well inside the watchdog unit's 3-minute budget.
+#: Let the gateway ride out a service restart inside this check's own deadline.
 WAIT = dt.timedelta(seconds=60)
 POLL = dt.timedelta(seconds=2)
 CONNECT_TIMEOUT_S = 1.0
@@ -69,7 +66,6 @@ CONNECT_TIMEOUT_S = 1.0
 #: login); the box normally boots at about 08:15, 45 minutes before 09:00.
 BOOT_GRACE = dt.timedelta(minutes=10)
 
-ACTION = "IB Gateway API port closed before the open: check ibgateway on the trader box"
 SOURCE = "crucible-executor/executor/v2_preopen_gateway.py"
 STATE_DIR = Path("/home/ec2-user/.local/state/crucible-v2/preopen-gateway")
 
@@ -83,7 +79,7 @@ Outcome = Literal[
 ]
 
 Probe = Callable[[], bool]
-Alert = Callable[[str, str], None]
+Alert = Callable[[str, str], bool]
 
 
 @dataclass(frozen=True)
@@ -98,13 +94,7 @@ class Result:
     detail: str = ""
 
 
-def port_open(host: str = HOST, port: int = PAPER_PORT, timeout: float = CONNECT_TIMEOUT_S) -> bool:
-    """Whether ``host:port`` accepts a TCP connection right now."""
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+_gateway_probe = partial(gateway_port_listening, HOST, PAPER_PORT, timeout_s=CONNECT_TIMEOUT_S)
 
 
 def wait_for_port(
@@ -128,7 +118,7 @@ def wait_for_port(
 
 def in_window(now: dt.datetime) -> bool:
     local = now.astimezone(NEW_YORK)
-    return WINDOW_OPEN <= local.time() < WINDOW_CLOSE and is_trading_day(local.date())
+    return WINDOW_OPEN <= local.time() < SESSION_OPEN and is_trading_day(local.date())
 
 
 def marker(state_dir: Path, day: str) -> Path:
@@ -143,25 +133,26 @@ def _mark(path: Path, now: dt.datetime) -> None:
 
 
 def alert_message(day: str, *, at: str, waited_s: float, gateway_unit: str) -> str:
+    action = gateway_human_action(GENERIC_GATEWAY_ACTION)
     return (
         f"*IB Gateway API port closed before the open — {day}*\n"
         f"{HOST}:{PAPER_PORT} accepted no connection for {waited_s:.0f} s at {at} ET; "
-        f"{GATEWAY_UNIT} is {gateway_unit}. The 09:30 v2 trader session connects "
+        f"{GATEWAY_UNIT} is {gateway_unit}. The {SESSION_OPEN:%H:%M} v2 trader session connects "
         "to this port and will fail at the open if it stays closed.\n"
-        f"HUMAN ACTION: {ACTION}"
+        + action
     )
 
 
-def _publish(message: str, dedup_key: str) -> None:
+def _publish(message: str, dedup_key: str) -> bool:
     from executor.notifier import publish_ops_alert
 
-    publish_ops_alert(message, severity="error", source=SOURCE, dedup_key=dedup_key)
+    return publish_ops_alert(message, severity="error", source=SOURCE, dedup_key=dedup_key)
 
 
 def check(
     *,
     now: dt.datetime,
-    probe: Probe = port_open,
+    probe: Probe = _gateway_probe,
     alert: Alert = _publish,
     run: Runner | None = None,
     state_dir: Path = STATE_DIR,
@@ -192,15 +183,13 @@ def check(
         )
     text = alert_message(day, at=f"{local:%H:%M}", waited_s=waited, gateway_unit=gateway)
     try:
-        alert(text, f"preopen-gateway-port-closed-{day}")
-    except Exception as exc:  # noqa: BLE001 -- recorded as alert_failed; the next tick retries
-        return Result(
-            "alert_failed",
-            day,
-            waited_s=round(waited, 1),
-            gateway_unit=gateway,
-            detail=f"{type(exc).__name__}: {exc}"[:200],
-        )
+        delivered = alert(text, f"preopen-gateway-port-closed-{day}")
+        detail = "no channel confirmed delivery"
+    except Exception as exc:  # noqa: BLE001 -- the next tick retries
+        delivered = False
+        detail = f"{type(exc).__name__}: {exc}"[:200]
+    if not delivered:
+        return Result("alert_failed", day, waited_s=round(waited, 1), gateway_unit=gateway, detail=detail)
     try:
         _mark(done, now)
     except OSError as exc:
@@ -228,8 +217,7 @@ def log_result(result: Result) -> None:
 def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> int:
     """``python -m executor.v2_preopen_gateway``; takes no arguments.
 
-    Exits 1 only when an alert was due and not delivered (the unit's ``-``
-    prefix keeps that from failing the watchdog; the line is in the journal).
+    Exits 1 when an alert was due and delivery was unconfirmed.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
@@ -240,7 +228,7 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
     return 1 if result.outcome == "alert_failed" else 0
 
 
-__all__ = ["ACTION", "Result", "check", "main", "port_open", "wait_for_port"]
+__all__ = ["Result", "check", "main", "wait_for_port"]
 
 
 if __name__ == "__main__":
