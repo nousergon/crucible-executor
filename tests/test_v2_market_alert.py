@@ -14,6 +14,7 @@ import pytest
 from krepis.telegram import INFORMATIONAL
 
 from executor import v2_market_alert as m
+from executor.ibgateway_health import RETIRED_BUILD_ACTION
 from executor.v2_trade_alert import Store
 
 # Wednesday 2026-11-11: the session trades the book of Tuesday 2026-11-10.
@@ -262,7 +263,7 @@ def test_a_retired_gateway_build_names_the_upgrade(tmp_path: Path) -> None:
         ibc_log_dir=logs,
     )
     ((text, _),) = sent.calls
-    assert "follow the IB Gateway instructions in DOCS.md on the trader box" in text
+    assert RETIRED_BUILD_ACTION in text
     assert "check the gateway login" not in text
 
 
@@ -270,7 +271,7 @@ def test_a_gateway_failure_without_the_dialog_keeps_the_login_action(tmp_path: P
     _, sent = _notify("open", _store(OPEN_DOCS), tmp_path, now=OPEN_AT, session=RUNNING, error="TimeoutError: x")
     ((text, _),) = sent.calls
     assert "Check the gateway login on the trading box." in text
-    assert "upgrade-ibgateway" not in text
+    assert RETIRED_BUILD_ACTION not in text
 
 
 def test_a_failed_code_pull_is_a_cross(tmp_path: Path) -> None:

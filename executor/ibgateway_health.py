@@ -18,7 +18,7 @@ Two pieces, both used by the connect paths in :mod:`executor.ibkr` and
   operator to run the upgrade.
 * :func:`gateway_human_action` names the cause when the gateway never opens its
   port: if the newest IBC log shows the "no longer supported" dialog, the
-  action is the upgrade instructions, not a re-login.
+  action is the build upgrade (:data:`UPGRADE_STEP`), not a re-login.
 
 Neither ever raises into the connect path: a failure here is logged and the
 caller carries on with what it would have done anyway.
@@ -52,8 +52,10 @@ RETIRED_BUILD_TEXT = "is no longer supported"
 _IBC_LOG_TAIL_BYTES = 512 * 1024
 
 GENERIC_GATEWAY_ACTION = "HUMAN ACTION: check ibgateway.service and the IB Gateway login on the trader box"
-UPGRADE_GUIDE = "the IB Gateway instructions in DOCS.md"
-RETIRED_BUILD_ACTION = f"IB retired this gateway build: follow {UPGRADE_GUIDE} on the trader box"
+#: How the operator replaces a retired build. The one home for this text: the
+#: 2172 alert, the port-never-opened diagnosis and the shell wait all read it.
+UPGRADE_STEP = "install IBKR's current standalone IB Gateway build on the trader box (DOCS.md section 5)"
+RETIRED_BUILD_ACTION = f"IB retired this gateway build: {UPGRADE_STEP}"
 HUMAN_ACTION_RETIRED_BUILD = f"HUMAN ACTION: {RETIRED_BUILD_ACTION}"
 
 #: The alert's dedup window: one alert per (date, severity) per day, across
@@ -133,9 +135,9 @@ def report_ib_warning(
             "Impact: once IB stops accepting the build, the gateway never opens its API port "
             "and no session can trade.\n"
             + (
-                f"You: follow {UPGRADE_GUIDE} on the trader box before {when.isoformat()}."
+                f"You: {UPGRADE_STEP} before {when.isoformat()}."
                 if act
-                else f"You: plan the upgrade on the trader box using {UPGRADE_GUIDE} before that date."
+                else f"You: plan the upgrade before that date: {UPGRADE_STEP}."
             )
         )
         severity = "error" if act else "warning"
@@ -205,32 +207,23 @@ def retired_build_in_ibc_log(log_dir: Path | None = None) -> bool:
 def gateway_human_action(default: str, log_dir: Path | None = None) -> str:
     """The HUMAN ACTION for a gateway whose port never opened.
 
-    The upgrade instructions when IBC logged a retired build, otherwise ``default``.
+    The upgrade script when IBC logged a retired build, otherwise ``default``.
     """
     return HUMAN_ACTION_RETIRED_BUILD if retired_build_in_ibc_log(log_dir) else default
 
 
 def _main() -> int:
-    parser = argparse.ArgumentParser(description="Check IB Gateway health")
-    modes = parser.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--retired-build-action", action="store_true")
-    modes.add_argument("--ibc-log-tail", action="store_true")
-    modes.add_argument("--generic-action", action="store_true")
+    """``python -m executor.ibgateway_health --retired-build-action``.
+
+    Prints the HUMAN ACTION for a gateway whose port never opened; the shell
+    wait (``infrastructure/wait-for-ibgateway.sh``) uses it so the text and the
+    detector have this module as their only home.
+    """
+    parser = argparse.ArgumentParser(description="Name the action for an IB Gateway whose port never opened")
+    parser.add_argument("--retired-build-action", action="store_true", required=True)
     parser.add_argument("--log-dir", type=Path)
     args = parser.parse_args()
-    if args.retired_build_action:
-        print(gateway_human_action(GENERIC_GATEWAY_ACTION, args.log_dir))
-        return 0
-
-    if args.generic_action:
-        print(GENERIC_GATEWAY_ACTION)
-        return 0
-
-    log = _ibc_log_tail(args.log_dir)
-    if log is not None:
-        name, tail = log
-        print(f"IBC log tail ({name}):")
-        print("\n".join(tail.splitlines()[-40:]))
+    print(gateway_human_action(GENERIC_GATEWAY_ACTION, args.log_dir))
     return 0
 
 
