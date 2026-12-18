@@ -1,0 +1,18 @@
+[Unit]
+Description=Daily v2 trader pre-open warm-up (alpha-engine-config-I15808)
+
+[Timer]
+# 09:00 New York time, weekdays: 45 minutes after the box boots (about 08:15)
+# and 30 before the 09:30 session, so a pinned venv that will not build shows
+# while there is time to act. The session-watchdog unit's pre-open gateway
+# port check covers the gateway in the same window.
+#
+# Persistent=false: a catch-up at a late boot could still be building when the
+# session starts; the session then simply builds as it always has.
+OnCalendar=Mon..Fri *-*-* 09:00:00 America/New_York
+AccuracySec=1s
+Persistent=false
+Unit=alpha-engine-trader-warmup.service
+
+[Install]
+WantedBy=timers.target

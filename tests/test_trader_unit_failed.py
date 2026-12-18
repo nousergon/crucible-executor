@@ -144,3 +144,11 @@ def test_a_failed_session_page_names_the_watchdog_and_others_do_not() -> None:
     assert "Auto-fix: the session watchdog restarts the session" in session
     reconcile = tuf.build_message("alpha-engine-trader-reconcile.service", {}, "tail", now)
     assert "Auto-fix: none." in reconcile and "watchdog" not in reconcile
+
+
+def test_a_failed_warmup_page_names_the_session_retry_and_verification() -> None:
+    """alpha-engine-config-I15808: the 09:00 warm-up runs the session's own build."""
+    now = dt.datetime(2026, 12, 18, 14, 2, tzinfo=dt.UTC)
+    warmup = tuf.build_message(tuf.WARMUP_UNIT, {}, "tail", now)
+    assert "The 09:30 ET session retries provisioning and the pinned venv build" in warmup
+    assert "verify that the 09:30 ET session writes its run record and order book" in warmup

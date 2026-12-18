@@ -17,6 +17,7 @@ merge onto the box that trades v1:
 from __future__ import annotations
 
 import configparser
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -27,6 +28,9 @@ ROOT = Path(__file__).parent.parent
 SYSTEMD = ROOT / "infrastructure" / "systemd"
 PROVISION = ROOT / "infrastructure" / "trader-provision.sh"
 BOOT_PULL = ROOT / "infrastructure" / "boot-pull.sh"
+WARMUP_DEADLINE = ROOT / "infrastructure" / "trader-warmup-deadline"
+LAUNCHER = ROOT / "infrastructure" / "trader-session-start.sh"
+SHARED_STARTUP = {"alpha-engine-trader-session", "alpha-engine-trader-warmup"}
 
 ENV_FILE = "/home/ec2-user/alpha-engine-config/crucible-trader/trader.env"
 PROVISION_ON_BOX = "/home/ec2-user/alpha-engine/infrastructure/trader-provision.sh"
@@ -35,7 +39,7 @@ TRADER_CHECKOUT = "/home/ec2-user/crucible-trader"
 #: unit stem -> (ExecStart tail, OnCalendar, Persistent)
 TRADER_UNITS = {
     "alpha-engine-trader-session": (
-        "scripts/trader_pinned.sh daily_session",
+        "daily_session",
         "Mon..Fri *-*-* 09:30:00 America/New_York",
         "false",
     ),
@@ -55,6 +59,13 @@ TRADER_UNITS = {
         "Mon..Fri *-*-* 16:10:00 America/New_York",
         "false",
     ),
+    # alpha-engine-config-I15808: the session's provisioning and venv build,
+    # at 09:00, so a broken build pages before the open.
+    "alpha-engine-trader-warmup": (
+        "warmup",
+        None,
+        "false",
+    ),
 }
 
 #: The units that connect to IB Gateway with the trader's ONE client id
@@ -71,13 +82,15 @@ BROKER_UNITS = (
 def _unit(path: Path) -> configparser.ConfigParser:
     parser = configparser.ConfigParser(strict=False, interpolation=None)
     parser.optionxform = str  # systemd keys are case-sensitive
-    parser.read(path)
+    parser.read([path, *sorted(path.with_name(f"{path.name}.d").glob("*.conf"))])
     return parser
 
 
 def _trader_files() -> list[Path]:
-    return sorted(SYSTEMD.glob("alpha-engine-trader-*")) + [
+    return sorted(path for path in SYSTEMD.glob("alpha-engine-trader-*") if path.is_file()) + [
         PROVISION,
+        LAUNCHER,
+        SYSTEMD / "trader-session-start.conf",
         ROOT / "infrastructure" / "session-hours-gate.sh",
     ]
 
@@ -91,7 +104,7 @@ TRADE_ALERT = "alpha-engine-v2-trade-alert"
 
 
 def test_every_trader_unit_ships_as_a_service_and_timer_pair() -> None:
-    shipped = {p.stem for p in SYSTEMD.glob("alpha-engine-trader-*")} - {FAILURE_NOTIFIER}
+    shipped = {p.stem for p in SYSTEMD.glob("alpha-engine-trader-*") if p.is_file()} - {FAILURE_NOTIFIER}
     assert shipped == set(TRADER_UNITS)
     for stem in TRADER_UNITS:
         assert (SYSTEMD / f"{stem}.service").is_file()
@@ -108,8 +121,17 @@ def test_the_service_runs_the_trader_from_its_env_file_after_provisioning(stem: 
     # No leading '-': a missing env file fails the unit instead of running
     # the trader with no store, no gateway and no routing decision.
     assert service["EnvironmentFile"] == ENV_FILE
-    assert service["ExecStartPre"] == f"/usr/bin/env bash {PROVISION_ON_BOX}"
-    assert service["ExecStart"] == f"/usr/bin/env bash {TRADER_CHECKOUT}/{exec_tail}"
+    if stem in SHARED_STARTUP:
+        assert "ExecStartPre" not in service
+        drop_in = SYSTEMD / f"{stem}.service.d" / "50-repo-managed.conf"
+        assert drop_in.resolve() == SYSTEMD / "trader-session-start.conf"
+        assert service["Environment"] == f"TRADER_SESSION_MODE={exec_tail}"
+        assert service["ExecStart"] == (
+            f"/usr/bin/env bash {PROVISION_ON_BOX.replace(PROVISION.name, LAUNCHER.name)} ${{TRADER_SESSION_MODE}}"
+        )
+    else:
+        assert service["ExecStartPre"] == f"/usr/bin/env bash {PROVISION_ON_BOX}"
+        assert service["ExecStart"] == f"/usr/bin/env bash {TRADER_CHECKOUT}/{exec_tail}"
     # The checkout may not exist until ExecStartPre clones it, and systemd
     # applies WorkingDirectory to ExecStartPre as well.
     assert service["WorkingDirectory"] == "/home/ec2-user"
@@ -120,6 +142,9 @@ def test_the_timer_fires_in_new_york_time_inside_the_boxs_up_window(stem: str) -
     timer = _unit(SYSTEMD / f"{stem}.timer")["Timer"]
     _, on_calendar, persistent = TRADER_UNITS[stem]
 
+    if on_calendar is None:
+        on_calendar = timer["OnCalendar"]
+        assert re.fullmatch(r"Mon\.\.Fri \*-\*-\* \d\d:\d\d:\d\d America/New_York", on_calendar)
     assert timer["OnCalendar"] == on_calendar
     assert timer["Persistent"] == persistent
     assert timer["Unit"] == f"{stem}.service"
@@ -127,6 +152,114 @@ def test_the_timer_fires_in_new_york_time_inside_the_boxs_up_window(stem: str) -
     # Box up ~08:15, stopped by the v1 postclose pipeline 17:10-17:50 New
     # York time (CloudTrail 2026-09-11 to -24).
     assert (8, 30) <= (hour, minute) <= (16, 50)
+
+
+def _run_warmup(
+    tmp_path: Path, clock: str, provision: str, pinned_body: str, *,
+    deadline: str | None = None, calendar: str | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run the launcher's warm-up with a stub New York clock, provisioning and pinned run."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    date = bin_dir / "date"
+    date.write_text(f"#!/bin/sh\necho '5 {clock} EST'\n")
+    date.chmod(0o755)
+    systemctl = bin_dir / "systemctl"
+    if calendar is None:
+        timer = _unit(SYSTEMD / "alpha-engine-trader-warmup.timer")["Timer"]
+        calendar = timer["OnCalendar"]
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        '[ "$*" = "show --property=TimersCalendar --value alpha-engine-trader-warmup.timer" ] '
+        "|| exit 1\n"
+        f"echo '{{ OnCalendar={calendar} ; next_elapse=Fri 2026-12-18 14:00:00 UTC }}'\n"
+    )
+    systemctl.chmod(0o755)
+    launcher = tmp_path / LAUNCHER.name
+    launcher.write_bytes(LAUNCHER.read_bytes())
+    (tmp_path / WARMUP_DEADLINE.name).write_text(deadline or WARMUP_DEADLINE.read_text())
+    pinned = tmp_path / "crucible-trader" / "scripts" / "trader_pinned.sh"
+    pinned.parent.mkdir(parents=True)
+    (tmp_path / PROVISION.name).write_text(provision)
+    pinned.write_text(pinned_body)
+    # Every stub inherits stdout, so a process that outlived the launcher
+    # holds the pipe open and this run would wait for it (or time out).
+    return subprocess.run(
+        ["bash", str(launcher), "warmup"],
+        timeout=8,
+        capture_output=True,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "TRACE": str(tmp_path / "trace"),
+        },
+    )
+
+
+def _trace(tmp_path: Path) -> tuple[str, ...]:
+    trace = tmp_path / "trace"
+    return tuple(trace.read_text().splitlines() if trace.exists() else ())
+
+
+@pytest.mark.parametrize(
+    ("clock", "deadline", "expected"),
+    [
+        ("091951", None, ("provisioned", "session_warmup")),
+        ("093000", None, ()),
+        ("091951", "09:19\n", ()),
+    ],
+)
+def test_late_warmup_bounds_both_startup_phases_by_one_elapsed_deadline(
+    tmp_path: Path,
+    clock: str,
+    deadline: str | None,
+    expected: tuple[str, ...],
+) -> None:
+    """A delayed launch gets only the time remaining before the cutoff.
+
+    At 09:19:51 four seconds remain: provisioning (2 s) finishes, the pinned
+    run (3 s) is cut off, and the whole warm-up group dies by SIGKILL, so the
+    launcher exits 128 + 9 and nothing it started writes after the deadline.
+    Moving the completion deadline to 09:19 closes the window before that launch."""
+    result = _run_warmup(
+        tmp_path,
+        clock,
+        'sleep 2; echo provisioned >> "$TRACE"\n',
+        'echo "$1" >> "$TRACE"; sleep 3; echo escaped >> "$TRACE"\n',
+        deadline=deadline,
+    )
+    assert result.returncode == (128 + 9 if expected else 0), result.stderr
+    assert _trace(tmp_path) == expected
+    assert b"status=complete" not in result.stdout
+    assert (b"trader-warmup status=killed" in result.stderr) == bool(expected)
+
+
+def test_warmup_does_not_start_before_the_installed_timer_schedule(tmp_path: Path) -> None:
+    result = _run_warmup(
+        tmp_path,
+        "091000",
+        'echo provisioned >> "$TRACE"\n',
+        'echo "$1" >> "$TRACE"\n',
+        calendar="Mon..Fri *-*-* 09:15:00 America/New_York",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _trace(tmp_path) == ()
+    assert b"status=skipped" in result.stdout
+
+
+def test_an_in_window_warmup_reports_completion_and_leaves_no_deadline_behind(tmp_path: Path) -> None:
+    """A warm-up that finishes early exits 0, logs its completion and cancels
+    its deadline instead of leaving it to hold the unit's output open."""
+    result = _run_warmup(
+        tmp_path,
+        "091000",
+        'echo provisioned >> "$TRACE"\n',
+        'echo "$1" >> "$TRACE"\n',
+    )
+    assert result.returncode == 0, result.stderr
+    assert _trace(tmp_path) == ("provisioned", "session_warmup")
+    assert result.stdout.decode().splitlines()[-1] == "trader-warmup status=complete"
 
 
 def test_the_two_day_bound_runs_never_catch_up_at_boot() -> None:
@@ -145,7 +278,7 @@ def test_the_two_day_bound_runs_never_catch_up_at_boot() -> None:
 
 
 def _start_minutes(stem: str) -> int:
-    hour, minute = map(int, re.search(r"(\d\d):(\d\d):00", TRADER_UNITS[stem][1]).groups())
+    hour, minute = map(int, re.search(r"(\d\d):(\d\d):00", _unit(SYSTEMD / f"{stem}.timer")["Timer"]["OnCalendar"]).groups())
     return hour * 60 + minute
 
 
@@ -197,22 +330,14 @@ def test_every_trader_unit_pages_through_the_notifier_when_it_fails(stem: str) -
 GATE_ON_BOX = "/home/ec2-user/alpha-engine/infrastructure/session-hours-gate.sh"
 
 
-def _service_lines(path: Path) -> list[str]:
-    return [line.strip() for line in path.read_text().splitlines() if not line.lstrip().startswith("#")]
-
-
 def test_the_session_refuses_a_start_outside_its_hours_before_anything_runs() -> None:
     """alpha-engine-config-I13544: a replaced timer fired the session at 20:36
-    and 20:38 ET; the trader held but still wrote a held run manifest. The
-    gate is an ExecCondition=, which systemd runs before ExecStartPre=, and it
-    is written above ExecStartPre= so the file reads in the order it runs."""
+    and 20:38 ET; the trader held but still wrote a held run manifest.
+    systemd evaluates ExecCondition before calling the shared startup launcher."""
     path = SYSTEMD / "alpha-engine-trader-session.service"
     service = _unit(path)["Service"]
     assert service["ExecCondition"] == f"/usr/bin/env bash {GATE_ON_BOX}"
-    lines = _service_lines(path)
-    condition = lines.index(f"ExecCondition=/usr/bin/env bash {GATE_ON_BOX}")
-    assert condition < lines.index(f"ExecStartPre=/usr/bin/env bash {PROVISION_ON_BOX}")
-    assert sum(line.startswith("ExecCondition=") for line in lines) == 1
+    assert sum(line.startswith("ExecCondition=") for line in path.read_text().splitlines()) == 1
     gate = ROOT / "infrastructure" / "session-hours-gate.sh"
     assert gate.is_file()
     # Only the session is gated: the other broker units run after the close.
@@ -276,7 +401,8 @@ def test_the_calendar_specs_parse(tmp_path: Path) -> None:
     analyze = subprocess.run(["which", "systemd-analyze"], capture_output=True, text=True)
     if analyze.returncode != 0:
         pytest.skip("systemd-analyze not installed")
-    for stem, (_, on_calendar, _) in TRADER_UNITS.items():
+    for stem in TRADER_UNITS:
+        on_calendar = _unit(SYSTEMD / f"{stem}.timer")["Timer"]["OnCalendar"]
         result = subprocess.run(["systemd-analyze", "calendar", on_calendar], capture_output=True, text=True)
         assert result.returncode == 0, f"{stem}: {result.stderr}"
 

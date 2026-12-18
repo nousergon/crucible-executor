@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -24,7 +25,7 @@ class _Client:
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object:  # noqa: N803
         if self.fail_on and Key.endswith(self.fail_on):
             raise RuntimeError("AccessDenied")
-        assert ContentType.startswith("text/plain")
+        assert ContentType == "application/json" if Key.endswith(".json") else ContentType.startswith("text/plain")
         self.buckets.add(Bucket)
         self.puts[Key] = Body
         return {}
@@ -156,7 +157,7 @@ def test_ship_writes_each_matching_unit_and_the_boot_pull_file(tmp_path: Path) -
     )
     base = "ops/box-logs/trading/2026-11-11"
     assert warnings == []
-    assert set(client.puts) == {
+    assert {key for key in client.puts if key.endswith(".log")} == {
         f"{base}/alpha-engine-trader-session.service.log",
         f"{base}/alpha-engine-v2-session-watchdog.service.log",
         f"{base}/alpha-engine-trader-failed@alpha-engine-trader-session.service.service.log",
@@ -195,6 +196,35 @@ def test_an_unreadable_journal_still_copies_the_boot_pull_file(tmp_path: Path) -
     assert warnings and "unit list" in warnings[0]
 
 
+@pytest.mark.parametrize(
+    ("journal", "status"),
+    [
+        ({}, "error"),
+        ({m.WARMUP_UNIT: b"box bash[123]: trader-warmup status=skipped\n"}, "error"),
+        ({m.WARMUP_UNIT: b"box bash[123]: trader-warmup status=complete\n"}, "ok"),
+    ],
+    ids=["uninstalled", "late-and-skipped", "completed"],
+)
+def test_the_independent_shipper_reports_missing_warmup_after_the_completion_deadline(
+    tmp_path: Path,
+    journal: dict[str, bytes],
+    status: str,
+) -> None:
+    client = _Client()
+    target = m.Target("b", "ops/box-logs")
+    report = f"{target.prefix}/trading/{m.WARMUP_REPORT}"
+    cutoff = dt.datetime(2026, 11, 13, 14, 20, tzinfo=dt.UTC)  # Friday, 09:20 EST
+    run = _Journal(journal)
+
+    m.ship(client=client, target=target, now=cutoff - dt.timedelta(seconds=1), run=run, boot_pull_log=tmp_path / "none")
+    assert report not in client.puts
+    m.ship(client=client, target=target, now=cutoff, run=run, boot_pull_log=tmp_path / "none")
+    result = json.loads(client.puts[report])
+    assert result["status"] == status
+    assert result["ran_at"] == cutoff.isoformat()
+    assert result["cadence_minutes"] == 3 * 24 * 60  # Next due Monday, no weekend miss.
+
+
 # --- main never pages -------------------------------------------------------------
 
 
@@ -215,7 +245,7 @@ def _main(**kwargs: object) -> int:
 def test_main_uploads_and_exits_zero() -> None:
     client = _Client()
     assert _main(client_factory=lambda region: client) == 0
-    assert client.buckets == {"bkt"} and len(client.puts) == 4
+    assert client.buckets == {"bkt"} and sum(key.endswith(".log") for key in client.puts) == 4
 
 
 def test_main_exits_zero_when_credentials_are_missing(caplog: pytest.LogCaptureFixture) -> None:
