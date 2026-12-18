@@ -150,16 +150,8 @@ def test_the_timer_fires_in_new_york_time_inside_the_boxs_up_window(stem: str) -
     assert (8, 30) <= (hour, minute) <= (16, 50)
 
 
-@pytest.mark.parametrize(
-    ("clock", "expected"),
-    [("091951", ("provisioned", "session_warmup")), ("093000", ())],
-)
-def test_late_warmup_bounds_both_startup_phases_by_one_elapsed_deadline(
-    tmp_path: Path,
-    clock: str,
-    expected: tuple[str, ...],
-) -> None:
-    """A delayed launch gets only the time remaining before the cutoff."""
+def _run_warmup(tmp_path: Path, clock: str, provision: str, pinned_body: str) -> subprocess.CompletedProcess[bytes]:
+    """Run the launcher's warm-up with a stub New York clock, provisioning and pinned run."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     date = bin_dir / "date"
@@ -169,18 +161,67 @@ def test_late_warmup_bounds_both_startup_phases_by_one_elapsed_deadline(
     launcher.write_bytes(LAUNCHER.read_bytes())
     pinned = tmp_path / "crucible-trader" / "scripts" / "trader_pinned.sh"
     pinned.parent.mkdir(parents=True)
-    (tmp_path / PROVISION.name).write_text('sleep 2; echo provisioned >> "$TRACE"\n')
-    pinned.write_text('echo "$1" >> "$TRACE"; sleep 3; echo escaped >> "$TRACE"\n')
-    trace = tmp_path / "trace"
-    result = subprocess.run(
+    (tmp_path / PROVISION.name).write_text(provision)
+    pinned.write_text(pinned_body)
+    # Every stub inherits stdout, so a process that outlived the launcher
+    # holds the pipe open and this run would wait for it (or time out).
+    return subprocess.run(
         ["bash", str(launcher), "warmup"],
         timeout=8,
         capture_output=True,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "TRACE": str(trace)},
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "TRACE": str(tmp_path / "trace"),
+        },
     )
-    assert result.returncode == (-9 if expected else 0), result.stderr
-    assert tuple(trace.read_text().splitlines() if trace.exists() else ()) == expected
+
+
+def _trace(tmp_path: Path) -> tuple[str, ...]:
+    trace = tmp_path / "trace"
+    return tuple(trace.read_text().splitlines() if trace.exists() else ())
+
+
+@pytest.mark.parametrize(
+    ("clock", "expected"),
+    [("091951", ("provisioned", "session_warmup")), ("093000", ())],
+)
+def test_late_warmup_bounds_both_startup_phases_by_one_elapsed_deadline(
+    tmp_path: Path,
+    clock: str,
+    expected: tuple[str, ...],
+) -> None:
+    """A delayed launch gets only the time remaining before the cutoff.
+
+    At 09:19:51 four seconds remain: provisioning (2 s) finishes, the pinned
+    run (3 s) is cut off, and the whole warm-up group dies by SIGKILL, so the
+    launcher exits 128 + 9 and nothing it started writes after the deadline.
+    At 09:30 the window is closed and nothing runs."""
+    result = _run_warmup(
+        tmp_path,
+        clock,
+        'sleep 2; echo provisioned >> "$TRACE"\n',
+        'echo "$1" >> "$TRACE"; sleep 3; echo escaped >> "$TRACE"\n',
+    )
+    assert result.returncode == (128 + 9 if expected else 0), result.stderr
+    assert _trace(tmp_path) == expected
     assert b"status=complete" not in result.stdout
+    assert (b"trader-warmup status=killed" in result.stderr) == bool(expected)
+
+
+def test_an_in_window_warmup_reports_completion_and_leaves_no_deadline_behind(tmp_path: Path) -> None:
+    """A warm-up that finishes early exits 0, logs its completion and cancels
+    its deadline instead of leaving it to hold the unit's output open."""
+    result = _run_warmup(
+        tmp_path,
+        "091000",
+        'echo provisioned >> "$TRACE"\n',
+        'echo "$1" >> "$TRACE"\n',
+    )
+    assert result.returncode == 0, result.stderr
+    assert _trace(tmp_path) == ("provisioned", "session_warmup")
+    assert result.stdout.decode().splitlines()[-1] == "trader-warmup status=complete"
 
 
 def test_the_two_day_bound_runs_never_catch_up_at_boot() -> None:

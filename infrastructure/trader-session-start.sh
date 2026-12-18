@@ -18,8 +18,26 @@ if [[ "$mode" == warmup ]]; then
         echo "trader-warmup status=skipped outside the 09:00–09:20 ET window"
         exit 0
     fi
-    # SIGKILL goes to timeout's entire process group, including the lock holder.
-    exec timeout --signal=KILL "${remaining}s" bash "$0" session_warmup
+    # The warm-up runs as its own process group, and at the deadline one SIGKILL
+    # reaches every process in it, including the lock holder. Not coreutils
+    # timeout: GNU's reaches the group only by killing itself, and uutils'
+    # (Ubuntu 26.04) kills the direct child alone, so grandchildren escape.
+    set -m
+    bash "$0" session_warmup &
+    warmup=$!
+    set +m
+    sleep "$remaining" &
+    deadline=$!
+    wait -n "$warmup" "$deadline" || true
+    if kill -0 "$warmup" 2>/dev/null; then
+        kill -KILL -- "-$warmup" 2>/dev/null || true
+        echo "trader-warmup status=killed at the 09:19:55 ET deadline" >&2
+    else
+        kill "$deadline" 2>/dev/null || true
+    fi
+    status=0
+    wait "$warmup" 2>/dev/null || status=$?
+    exit "$status"
 fi
 
 case "$mode" in
