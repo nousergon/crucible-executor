@@ -385,9 +385,10 @@ def publish_ops_alert(
     dedup_key: str | None = None,
     dedup_window_min: int | None = None,
 ) -> bool:
-    """Return whether SNS or flow-doctor confirms delivery.
+    """Return whether krepis confirms delivery for the dedup key.
 
-    A library dedup hit confirms a previous delivery. A mute does not.
+    A library dedup hit confirms a previous delivery. Flow Doctor routes the
+    Telegram copy independently and cannot confirm the krepis dedup marker.
     ``dedup_window_min`` overrides ``alerts.publish``'s own dedup window for
     ``dedup_key``; left as None, the library default applies.
 
@@ -418,14 +419,13 @@ def publish_ops_alert(
         subject = message.split("\n", 1)[0].replace("*", "").strip()
         if not subject:
             subject = f"Executor alert [{severity.upper()}]"
-        report_id = fd.notify_event(
+        fd.notify_event(
             subject,
             body=message,
             severity=_normalize_flow_doctor_severity(severity),
             dedup_key=dedup_key or subject,
             context={"source": source},
         )
-        delivered = delivered or (report_id is not None and fd.last_dispatched() is True)
     except Exception as exc:
         logger.warning("flow-doctor notify_event failed for ops alert (%s): %s", source, exc)
     if not delivered:
