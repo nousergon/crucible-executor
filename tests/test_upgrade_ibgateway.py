@@ -180,13 +180,32 @@ def test_success_swaps_in_the_new_build_and_keeps_a_backup(box: dict) -> None:
 
 
 def test_an_open_port_without_an_api_handshake_restores_the_old_install(box: dict) -> None:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        result = _run(box, API_PORT=str(listener.getsockname()[1]))
-    assert "paper account handshake" in result.stderr
-    assert result.returncode != 0
+    from executor.v2_market_alert import PAPER_PORT
+
     home = box["home"]
+    config = home / "trader.conf"
+    config.write_text(
+        f"CRUCIBLE_TRADER_IB_PORT={PAPER_PORT}\nCRUCIBLE_TRADER_IB_HOST=127.0.0.1\n"
+        "CRUCIBLE_TRADER_IB_CLIENT_ID=5\nCRUCIBLE_TRADER_IB_MASTER_CLIENT_ID=6\n"
+    )
+    shim = home / "probe"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from executor import ibgateway_maintenance as maintenance\n"
+        f"maintenance.TRADER_ENV = Path({str(config)!r})\n"
+        "sys.argv = sys.argv[2:]\n"
+        "raise SystemExit(maintenance.main())\n"
+    )
+    shim.chmod(0o755)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", PAPER_PORT))
+        listener.listen()
+        result = _run(box, UPGRADE_IBGW_PYTHON=str(shim))
+    assert "paper account handshake" in result.stderr
+    assert "failed within 4s" in result.stderr
+    assert result.returncode != 0
     assert (home / "ibgateway" / "marker").read_text() == "old install"
     assert _backups(home) == []
     assert any(p.name.startswith("ibgateway.failed.") for p in home.iterdir())
