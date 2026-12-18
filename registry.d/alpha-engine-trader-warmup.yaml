@@ -11,7 +11,7 @@ lifecycle: in-service
 authority_tier: observe-only
 authority_tier_reason: Builds the pinned environment and imports the session without connecting to the broker.
 cadence: weekday_sf
-cadence_source: The 09:00 ET timer. Box log shipping checks for the completion marker from 09:20 ET on trading days.
+cadence_source: alpha-engine-trader-warmup.timer schedules the start. Box log shipping checks the completion marker from the New York time set in infrastructure/trader-warmup-deadline on trading days.
 signals:
   execution: {status: emitted, reason: systemd records the invocation and the box shipper copies its journal.}
   cost: {status: "n/a", reason: The warm-up uses the already running executor box.}

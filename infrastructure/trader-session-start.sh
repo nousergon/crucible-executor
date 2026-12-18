@@ -20,8 +20,18 @@ if [[ "$mode" == warmup ]]; then
     fi
     now=$((10#${clock:0:2} * 3600 + 10#${clock:2:2} * 60 + 10#${clock:4:2}))
     remaining=$((cutoff - now))
-    if (( weekday > 5 || now < 9 * 3600 || remaining <= 0 )); then
-        echo "trader-warmup status=skipped outside the 09:00–${due} ET window"
+    timer=alpha-engine-trader-warmup.timer
+    calendar=$(systemctl show --property=TimersCalendar --value "$timer")
+    # The installed timer has one weekday schedule in the New York clock.
+    pattern='^\{ OnCalendar=Mon\.\.Fri \*-\*-\* (([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])) America/New_York ; next_elapse=[^{}]*\}$'
+    if [[ ! "$calendar" =~ $pattern ]]; then
+        echo "trader-warmup: expected one weekday New York schedule from $timer" >&2
+        exit 2
+    fi
+    start=${BASH_REMATCH[1]}
+    start_seconds=$((10#${start:0:2} * 3600 + 10#${start:3:2} * 60 + 10#${start:6:2}))
+    if (( weekday > 5 || now < start_seconds || remaining <= 0 )); then
+        echo "trader-warmup status=skipped outside the ${start}–${due} ET window"
         exit 0
     fi
     # The warm-up runs as its own process group, and at the deadline one SIGKILL

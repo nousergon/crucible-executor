@@ -63,7 +63,7 @@ TRADER_UNITS = {
     # at 09:00, so a broken build pages before the open.
     "alpha-engine-trader-warmup": (
         "warmup",
-        "Mon..Fri *-*-* 09:00:00 America/New_York",
+        None,
         "false",
     ),
 }
@@ -142,6 +142,9 @@ def test_the_timer_fires_in_new_york_time_inside_the_boxs_up_window(stem: str) -
     timer = _unit(SYSTEMD / f"{stem}.timer")["Timer"]
     _, on_calendar, persistent = TRADER_UNITS[stem]
 
+    if on_calendar is None:
+        on_calendar = timer["OnCalendar"]
+        assert re.fullmatch(r"Mon\.\.Fri \*-\*-\* \d\d:\d\d:\d\d America/New_York", on_calendar)
     assert timer["OnCalendar"] == on_calendar
     assert timer["Persistent"] == persistent
     assert timer["Unit"] == f"{stem}.service"
@@ -152,7 +155,8 @@ def test_the_timer_fires_in_new_york_time_inside_the_boxs_up_window(stem: str) -
 
 
 def _run_warmup(
-    tmp_path: Path, clock: str, provision: str, pinned_body: str, *, deadline: str | None = None,
+    tmp_path: Path, clock: str, provision: str, pinned_body: str, *,
+    deadline: str | None = None, calendar: str | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run the launcher's warm-up with a stub New York clock, provisioning and pinned run."""
     bin_dir = tmp_path / "bin"
@@ -160,6 +164,17 @@ def _run_warmup(
     date = bin_dir / "date"
     date.write_text(f"#!/bin/sh\necho '5 {clock} EST'\n")
     date.chmod(0o755)
+    systemctl = bin_dir / "systemctl"
+    if calendar is None:
+        timer = _unit(SYSTEMD / "alpha-engine-trader-warmup.timer")["Timer"]
+        calendar = timer["OnCalendar"]
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        '[ "$*" = "show --property=TimersCalendar --value alpha-engine-trader-warmup.timer" ] '
+        "|| exit 1\n"
+        f"echo '{{ OnCalendar={calendar} ; next_elapse=Fri 2026-12-18 14:00:00 UTC }}'\n"
+    )
+    systemctl.chmod(0o755)
     launcher = tmp_path / LAUNCHER.name
     launcher.write_bytes(LAUNCHER.read_bytes())
     (tmp_path / WARMUP_DEADLINE.name).write_text(deadline or WARMUP_DEADLINE.read_text())
@@ -218,6 +233,19 @@ def test_late_warmup_bounds_both_startup_phases_by_one_elapsed_deadline(
     assert _trace(tmp_path) == expected
     assert b"status=complete" not in result.stdout
     assert (b"trader-warmup status=killed" in result.stderr) == bool(expected)
+
+
+def test_warmup_does_not_start_before_the_installed_timer_schedule(tmp_path: Path) -> None:
+    result = _run_warmup(
+        tmp_path,
+        "091000",
+        'echo provisioned >> "$TRACE"\n',
+        'echo "$1" >> "$TRACE"\n',
+        calendar="Mon..Fri *-*-* 09:15:00 America/New_York",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _trace(tmp_path) == ()
+    assert b"status=skipped" in result.stdout
 
 
 def test_an_in_window_warmup_reports_completion_and_leaves_no_deadline_behind(tmp_path: Path) -> None:
