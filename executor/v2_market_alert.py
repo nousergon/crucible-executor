@@ -117,6 +117,7 @@ AFTER_CLOSE = (
 #: This alert's own IB API client id, set in its units. Never one the trader
 #: uses (:func:`_refused_client_ids`) and never v1's 1-3.
 CLIENT_ID_VAR = "CRUCIBLE_V2_ALERT_IB_CLIENT_ID"
+READ_ONLY_ALERT_CLIENT_ID = 44
 _V1_CLIENT_IDS = frozenset({1, 2, 3})
 _TRADER_CLIENT_ID_VARS = ("CRUCIBLE_TRADER_IB_CLIENT_ID", "CRUCIBLE_TRADER_IB_MASTER_CLIENT_ID")
 #: IB Gateway's PAPER API port; the trader refuses any other.
@@ -366,9 +367,6 @@ def read_broker(env: Mapping[str, str], client_id: int, *, want_orders: bool) ->
         try:
             # readonly=True: the session can read but never place or cancel an order.
             ib.connect(host, port, clientId=client_id, timeout=15, readonly=True)
-        except Exception as exc:  # noqa: BLE001 -- reported as a failed line, never raised
-            return Broker(error=f"{type(exc).__name__}: {str(exc)[:120]}")
-        try:
             accounts = [str(a) for a in cast(list[object], ib.managedAccounts() or [])]
             if not accounts:
                 kind = "unknown"

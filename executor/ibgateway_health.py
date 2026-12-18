@@ -26,10 +26,12 @@ caller carries on with what it would have done anyway.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import datetime as dt
 import logging
 import re
+import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 
@@ -50,6 +52,7 @@ RETIRED_BUILD_TEXT = "is no longer supported"
 #: Read at most this much of the newest IBC log's tail.
 _IBC_LOG_TAIL_BYTES = 512 * 1024
 
+GENERIC_GATEWAY_ACTION = "HUMAN ACTION: check ibgateway.service and the IB Gateway login on the trader box"
 UPGRADE_SCRIPT = "infrastructure/upgrade-ibgateway.sh"
 RETIRED_BUILD_ACTION = f"IB retired this gateway build: run {UPGRADE_SCRIPT} on the trader box"
 HUMAN_ACTION_RETIRED_BUILD = f"HUMAN ACTION: {RETIRED_BUILD_ACTION}"
@@ -62,7 +65,7 @@ DEDUP_WINDOW_MIN = 24 * 60
 #: ``act`` too, so the 14-day error still fires after the 45-day warning.
 _ALERTED: set[tuple[dt.date, bool, dt.date]] = set()
 
-Alert = Callable[..., None]
+Alert = Callable[..., bool]
 
 
 def parse_desupport_date(message: str) -> dt.date | None:
@@ -89,10 +92,12 @@ def _default_alert(
     source: str,
     dedup_key: str | None = None,
     dedup_window_min: int | None = None,
-) -> None:
+) -> bool:
     from executor.notifier import publish_ops_alert
 
-    publish_ops_alert(message, severity=severity, source=source, dedup_key=dedup_key, dedup_window_min=dedup_window_min)
+    return publish_ops_alert(
+        message, severity=severity, source=source, dedup_key=dedup_key, dedup_window_min=dedup_window_min,
+    )
 
 
 def report_ib_warning(
@@ -141,13 +146,15 @@ def report_ib_warning(
             )
         )
         severity = "error" if act else "warning"
-        (alert or _default_alert)(
+        delivered = (alert or _default_alert)(
             body,
             severity=severity,
             source="ibgateway_desupport",
             dedup_key=f"ib-2172-{when.isoformat()}-{severity}-{today.isoformat()}",
             dedup_window_min=DEDUP_WINDOW_MIN,
         )
+        if not delivered:
+            return False
         _ALERTED.add((when, act, today))
         return True
     except Exception as exc:  # noqa: BLE001 -- an errorEvent handler must never raise
@@ -180,27 +187,26 @@ def desupport_watch(ib: object, *, alert: Alert | None = None) -> Generator[None
             report_ib_warning(code, message, alert=alert)
 
 
-def retired_build_in_ibc_log(log_dir: Path | None = None) -> bool:
-    """True when the newest IBC log (default :data:`IBC_LOG_DIR`) shows IB's
-    "no longer supported" dialog.
-
-    Never raises: anything unreadable is False.
-    """
-    log_dir = IBC_LOG_DIR if log_dir is None else log_dir
+def _ibc_log_tail(log_dir: Path | None) -> tuple[Path, str] | None:
+    directory = IBC_LOG_DIR if log_dir is None else log_dir
     try:
-        logs = [p for p in log_dir.iterdir() if p.is_file()]
+        logs = [path for path in directory.iterdir() if path.is_file()]
         if not logs:
-            return False
-        newest = max(logs, key=lambda p: p.stat().st_mtime)
-        with newest.open("rb") as fh:
-            fh.seek(0, 2)
-            size = fh.tell()
-            fh.seek(max(0, size - _IBC_LOG_TAIL_BYTES))
-            tail = fh.read().decode("utf-8", errors="replace")
-        return RETIRED_BUILD_TEXT in tail
-    except Exception as exc:  # noqa: BLE001 -- cause naming must never mask the real failure
-        logger.info("IBC log not read for a retired-build check (%s): %s", log_dir, exc)
-        return False
+            return None
+        newest = max(logs, key=lambda path: path.stat().st_mtime)
+        with newest.open("rb") as stream:
+            stream.seek(0, 2)
+            stream.seek(max(0, stream.tell() - _IBC_LOG_TAIL_BYTES))
+            return newest, stream.read(_IBC_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError as exc:
+        logger.info("IBC log not read (%s): %s", directory, exc)
+        return None
+
+
+def retired_build_in_ibc_log(log_dir: Path | None = None) -> bool:
+    """Whether the bounded tail of the newest IBC log shows a retired build."""
+    log = _ibc_log_tail(log_dir)
+    return log is not None and RETIRED_BUILD_TEXT in log[1]
 
 
 def gateway_human_action(default: str, log_dir: Path | None = None) -> str:
@@ -209,3 +215,37 @@ def gateway_human_action(default: str, log_dir: Path | None = None) -> str:
     The upgrade script when IBC logged a retired build, otherwise ``default``.
     """
     return HUMAN_ACTION_RETIRED_BUILD if retired_build_in_ibc_log(log_dir) else default
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(description="Check IB Gateway health")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--retired-build-action", action="store_true")
+    modes.add_argument("--ibc-log-tail", action="store_true")
+    modes.add_argument("--api-ready", type=int, metavar="PORT")
+    parser.add_argument("--log-dir", type=Path)
+    args = parser.parse_args()
+    if args.retired_build_action:
+        print(gateway_human_action(GENERIC_GATEWAY_ACTION, args.log_dir))
+        return 0
+
+    if args.ibc_log_tail:
+        log = _ibc_log_tail(args.log_dir)
+        if log is not None:
+            name, tail = log
+            print(f"IBC log tail ({name}):")
+            print("\n".join(tail.splitlines()[-40:]))
+        return 0
+
+    from executor.v2_market_alert import READ_ONLY_ALERT_CLIENT_ID, read_broker
+
+    port = str(args.api_ready)
+    while True:
+        result = read_broker({"CRUCIBLE_TRADER_IB_PORT": port}, READ_ONLY_ALERT_CLIENT_ID, want_orders=False)
+        if result.error is None and result.account_kind == "paper":
+            return 0
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

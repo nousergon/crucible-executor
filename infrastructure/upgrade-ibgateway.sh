@@ -1,7 +1,7 @@
 #!/bin/bash
 # Upgrade IB Gateway on the trader box to IBKR's latest standalone build.
 #
-#   sudo bash /home/ec2-user/alpha-engine/infrastructure/upgrade-ibgateway.sh [--force]
+#   sudo bash /home/ec2-user/alpha-engine/infrastructure/upgrade-ibgateway.sh
 #
 # Why (alpha-engine-config-I16299): IBKR retires old gateway builds. On
 # 2026-12-17 build 1044.1g was refused at login ("The version of the application
@@ -14,7 +14,7 @@
 # Order, chosen so that a failure at any step leaves the previous install
 # running or restored:
 #   1. refuse while an alpha-engine unit is running (it may be trading through
-#      the gateway), unless --force;
+#      the gateway);
 #   2. download the latest-standalone installer and install it into a STAGING
 #      dir (~/ibgateway.new), then check that it has jars, .install4j,
 #      ibgateway.vmoptions and jre/bin/java. Nothing live is touched yet;
@@ -29,8 +29,8 @@
 #      installer records the temporary JRE it unpacked and then deleted (and
 #      here, the staging path), and IBC then fails with "Can't find suitable
 #      Java installation";
-#   8. start ibgateway.service and wait up to 120 s for the API port.
-# Until step 8 sees the port open, an EXIT trap rolls back: the new install is
+#   8. start ibgateway.service and wait up to 120 s for a read-only API handshake.
+# Until step 8 completes the API handshake, an EXIT trap rolls back: the new install is
 # moved to ~/ibgateway.failed.<epoch>, the backup is moved back, and
 # ibgateway.service is restarted on the old build. The trap prints the IBC log
 # tail and the script exits non-zero.
@@ -54,20 +54,27 @@ IBC_START="$USER_HOME/ibc/gatewaystart.sh"
 IBC_LOG_DIR="$USER_HOME/ibc/logs"
 INSTALLER_URL="https://download2.interactivebrokers.com/installers/ibgateway/latest-standalone/ibgateway-latest-standalone-linux-x64.sh"
 API_PORT="${API_PORT:-4002}"
-PORT_WAIT_S=120
+READY_WAIT_S=120
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+GATEWAY_PYTHON="${UPGRADE_IBGW_PYTHON:-$REPO_DIR/.venv/bin/python}"
 STAMP="$(date +%s)"
 
 log() { echo "[upgrade-ibgateway] $*"; }
 die() { echo "[upgrade-ibgateway] ERROR: $*" >&2; exit 1; }
 as_user() { sudo -u "$USER_NAME" HOME="$USER_HOME" "$@"; }
 
-force=0
-for arg in "$@"; do
-    case "$arg" in
-        --force) force=1 ;;
-        *) die "unknown argument: $arg (usage: upgrade-ibgateway.sh [--force])" ;;
-    esac
-done
+[ "$#" -eq 0 ] || die "usage: upgrade-ibgateway.sh"
+
+require_idle_units() {
+    local busy
+    if ! busy="$(systemctl list-units --all --plain --no-legend --no-pager \
+        --state=active,activating,reloading 'alpha-engine-*')"; then
+        die "could not enumerate alpha-engine units"
+    fi
+    if [ -n "$busy" ]; then
+        die "alpha-engine units are active, activating, or reloading: $busy"
+    fi
+}
 
 # The build number of an install, from its jts4launch-<build>.jar; "unknown"
 # when it cannot be read.
@@ -81,23 +88,14 @@ jar_build() {
     fi
 }
 
-newest_ibc_log() {
-    find "$IBC_LOG_DIR" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null \
-        | sort -rn | head -n 1 | cut -d' ' -f2- || true
-}
-
 ibc_log_tail() {
-    local newest_log
-    newest_log="$(newest_ibc_log)"
-    if [ -n "$newest_log" ]; then
-        echo "[upgrade-ibgateway] tail of $newest_log:" >&2
-        tail -n 40 "$newest_log" >&2 || true
+    if [ -x "$GATEWAY_PYTHON" ]; then
+        (cd "$REPO_DIR" && as_user "$GATEWAY_PYTHON" -m executor.ibgateway_health \
+            --ibc-log-tail --log-dir "$IBC_LOG_DIR") >&2 || true
     fi
 }
 
 unit_installed() { systemctl cat ibgateway.service > /dev/null 2>&1; }
-
-port_open() { (echo > "/dev/tcp/127.0.0.1/$API_PORT") 2> /dev/null; }
 
 # ── Rollback ─────────────────────────────────────────────────────────────────
 success=0
@@ -143,15 +141,7 @@ trap on_exit EXIT
 [ ! -e "$STAGING_DIR" ] || die "$STAGING_DIR exists (an earlier run?); move it away and rerun"
 
 # 1. Nothing may be using the gateway.
-busy="$(systemctl list-units --plain --no-legend --state=active,activating,reloading \
-    'alpha-engine-*.service' 2> /dev/null | awk '{print $1}' || true)"
-if [ -n "$busy" ]; then
-    if [ "$force" -eq 1 ]; then
-        log "--force: upgrading although these units are running: $(echo "$busy" | tr '\n' ' ')"
-    else
-        die "alpha-engine units are running and may be using the gateway: $(echo "$busy" | tr '\n' ' ')- rerun when they finish, or pass --force"
-    fi
-fi
+require_idle_units
 
 # IBC's version directory, e.g. TWS_MAJOR_VRSN=1044 -> ~/ibgateway/1044.
 ibc_version="$(sed -n 's/^[[:space:]]*TWS_MAJOR_VRSN=["'\'']\{0,1\}\([0-9][0-9]*\).*/\1/p' "$IBC_START" | tail -n 1)"
@@ -176,7 +166,9 @@ log "staged build $new_build"
 
 # 3. Stop the gateway (a first install may have no unit yet).
 if unit_installed; then
+    [ -x "$GATEWAY_PYTHON" ] || die "gateway probe interpreter missing: $GATEWAY_PYTHON"
     log "stopping ibgateway.service"
+    require_idle_units
     stopped=1
     systemctl stop ibgateway
 else
@@ -209,7 +201,7 @@ for cfg in pref_jre.cfg inst_jre.cfg; do
 done
 log "JRE recorded as $jre"
 
-# 8. Start and wait for the API port.
+# 8. Start and wait for a read-only API handshake.
 if ! unit_installed; then
     success=1
     log "build $new_build installed; ibgateway.service is not installed yet: install it (DOCS.md section 7) and start it"
@@ -218,14 +210,13 @@ fi
 log "starting ibgateway.service"
 stopped=1
 systemctl start ibgateway
-for i in $(seq 1 "$PORT_WAIT_S"); do
-    if port_open; then
-        success=1
-        log "IB Gateway build $new_build is listening on port $API_PORT after ${i}s"
-        [ -n "$backup" ] && log "previous install kept at $backup"
-        exit 0
+if (cd "$REPO_DIR" && as_user timeout "$READY_WAIT_S" "$GATEWAY_PYTHON" \
+    -m executor.ibgateway_health --api-ready "$API_PORT"); then
+    success=1
+    log "IB Gateway build $new_build passed the API handshake on port $API_PORT"
+    if [ -n "$backup" ]; then
+        log "previous install kept at $backup"
     fi
-    sleep 1
-done
-echo "[upgrade-ibgateway] ERROR: port $API_PORT did not open within ${PORT_WAIT_S}s on build $new_build" >&2
-exit 1
+    exit 0
+fi
+die "API handshake on port $API_PORT failed within ${READY_WAIT_S}s on build $new_build"

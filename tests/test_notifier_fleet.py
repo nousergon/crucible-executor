@@ -151,9 +151,10 @@ def test_publish_ops_alert_routes_telegram_via_flow_doctor(mock_get_fd):
 
     mock_fd = MagicMock()
     mock_fd.notify_event.return_value = "rid-1"
+    mock_fd.last_dispatched.return_value = True
     mock_get_fd.return_value = mock_fd
-    with patch.object(alerts, "publish") as publish_mock:
-        publish_ops_alert(
+    with patch.object(alerts, "publish", return_value=alerts.PublishResult()) as publish_mock:
+        assert publish_ops_alert(
             "turnover breach",
             severity="ERROR",
             source="alpha-engine/executor/turnover_tripwire.py",

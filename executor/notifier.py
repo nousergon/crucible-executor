@@ -22,8 +22,10 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime
+from typing import TypedDict, cast
 
 import pytz
+from flow_doctor import FlowDoctor
 from nousergon_lib.flow_doctor_fleet import trade_alert_dedup_key
 from nousergon_lib.logging import get_flow_doctor
 from nousergon_lib.telegram import send_message
@@ -371,6 +373,10 @@ def _normalize_flow_doctor_severity(severity: str) -> str:
     return normalized
 
 
+class _DedupOptions(TypedDict, total=False):
+    dedup_window_min: int
+
+
 def publish_ops_alert(
     message: str,
     *,
@@ -378,19 +384,20 @@ def publish_ops_alert(
     source: str,
     dedup_key: str | None = None,
     dedup_window_min: int | None = None,
-) -> None:
-    """Dual-channel ops alert: SNS via alerts.publish + Telegram via flow-doctor.
+) -> bool:
+    """Return whether SNS or flow-doctor confirms delivery.
 
+    A library dedup hit confirms a previous delivery. A mute does not.
     ``dedup_window_min`` overrides ``alerts.publish``'s own dedup window for
     ``dedup_key``; left as None, the library default applies.
 
     Migration arc: config#1740 T3 — retire raw ``telegram=True`` fan-out to
     General; executor flow-doctor.yaml routes by severity to forum topics.
     """
-    from nousergon_lib import alerts as _alerts
+    from krepis import alerts
 
-    window = {} if dedup_window_min is None else {"dedup_window_min": dedup_window_min}
-    _alerts.publish(
+    window: _DedupOptions = {} if dedup_window_min is None else {"dedup_window_min": dedup_window_min}
+    result = alerts.publish(
         message=message,
         severity=severity,
         source=source,
@@ -399,23 +406,26 @@ def publish_ops_alert(
         dedup_key=dedup_key,
         **window,
     )
-    fd = get_flow_doctor()
+    delivered = result.sns.ok or result.telegram.ok or result.dedup_skipped
+    fd = cast(FlowDoctor | None, get_flow_doctor())
     if fd is None:
-        return
+        if not delivered:
+            logger.warning("Ops alert delivery unconfirmed (%s)", source)
+        return delivered
     try:
         subject = message.split("\n", 1)[0].replace("*", "").strip()
         if not subject:
             subject = f"Executor alert [{severity.upper()}]"
-        fd.notify_event(
+        report_id = fd.notify_event(
             subject,
             body=message,
             severity=_normalize_flow_doctor_severity(severity),
             dedup_key=dedup_key or subject,
             context={"source": source},
         )
+        delivered = delivered or (report_id is not None and fd.last_dispatched() is True)
     except Exception as exc:
-        logger.warning(
-            "flow-doctor notify_event failed for ops alert (%s): %s — SNS already sent",
-            source,
-            exc,
-        )
+        logger.warning("flow-doctor notify_event failed for ops alert (%s): %s", source, exc)
+    if not delivered:
+        logger.warning("Ops alert delivery unconfirmed (%s)", source)
+    return delivered

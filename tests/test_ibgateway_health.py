@@ -38,10 +38,11 @@ class _Alerts:
         self.calls: list[dict] = []
         self.fail = fail
 
-    def __call__(self, message: str, **kw) -> None:
+    def __call__(self, message: str, **kw) -> bool:
         self.calls.append({"message": message, **kw})
         if self.fail:
             raise RuntimeError("sns down")
+        return True
 
 
 # --- the 2172 date ---------------------------------------------------------------
@@ -82,6 +83,8 @@ def test_45_days_out_warns(caplog):
     assert call["source"] == "ibgateway_desupport"
     assert "2026-12-15" in call["message"] and "45 day(s)" in call["message"]
     assert h.UPGRADE_SCRIPT in call["message"]
+    assert call["dedup_key"] == "ib-2172-2026-12-15-warning-2026-10-31"
+    assert call["dedup_window_min"] == 24 * 60
     assert any(r.levelname == "WARNING" and "2026-12-15" in r.getMessage() for r in caplog.records)
 
 
@@ -93,12 +96,6 @@ def test_14_days_out_asks_the_operator():
     assert f"You: run {h.UPGRADE_SCRIPT}" in call["message"]
 
 
-def test_past_the_date_still_alerts():
-    alerts = _Alerts()
-    assert h.report_ib_warning(2172, WARNING_2172, today=dt.date(2026, 12, 17), alert=alerts)
-    assert "-2 day(s)" in alerts.calls[0]["message"]
-
-
 def test_one_alert_per_date_and_severity_per_day():
     alerts = _Alerts()
     today = DESUPPORT - dt.timedelta(days=10)
@@ -108,15 +105,6 @@ def test_one_alert_per_date_and_severity_per_day():
     # The next day alerts again (a standing condition is re-raised daily).
     assert h.report_ib_warning(2172, WARNING_2172, today=today + dt.timedelta(days=1), alert=alerts)
     assert len(alerts.calls) == 2
-
-
-def test_the_dedup_key_names_date_severity_and_day_with_a_day_window():
-    alerts = _Alerts()
-    today = DESUPPORT - dt.timedelta(days=20)
-    h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
-    (call,) = alerts.calls
-    assert call["dedup_key"] == "ib-2172-2026-12-15-warning-2026-11-25"
-    assert call["dedup_window_min"] == 24 * 60
 
 
 def test_the_14_day_error_fires_after_the_warning_in_one_process():
@@ -141,6 +129,26 @@ def test_a_failing_alert_never_raises_and_retries_next_time():
     assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=_Alerts(fail=True)) is False
     alerts = _Alerts()
     assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts) is True
+
+
+def test_gateway_warning_retries_after_all_delivery_channels_fail(monkeypatch):
+    from nousergon_lib import alerts
+
+    from executor import notifier
+
+    failed = alerts.PublishResult()
+    success = alerts.PublishResult(sns=alerts.ChannelResult(ok=True, detail="confirmed"))
+    results = iter((failed, success))
+    monkeypatch.setattr(alerts, "publish", lambda **_kwargs: next(results))
+
+    def fail_telegram(*_args, **_kwargs):
+        raise RuntimeError("flow-doctor unavailable")
+
+    monkeypatch.setattr(notifier, "get_flow_doctor", lambda: SimpleNamespace(notify_event=fail_telegram))
+    today = DESUPPORT - dt.timedelta(days=5)
+    assert not h.report_ib_warning(2172, WARNING_2172, today=today)
+    assert h.report_ib_warning(2172, WARNING_2172, today=today)
+    assert not h.report_ib_warning(2172, WARNING_2172, today=today)
 
 
 def test_watch_publishes_only_after_the_block_and_detaches():

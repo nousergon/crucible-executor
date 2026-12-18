@@ -52,8 +52,9 @@ class _Box:
 def published(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     sent: list[dict[str, Any]] = []
 
-    def _publish(message: str, **kwargs: Any) -> None:
+    def _publish(message: str, **kwargs: Any) -> bool:
         sent.append({"message": message, **kwargs})
+        return True
 
     monkeypatch.setattr(tuf, "publish_ops_alert", _publish)
     return sent

@@ -4,8 +4,8 @@
 The script runs for real under bash against a scratch home. ``sudo``, ``id``,
 ``systemctl`` and ``curl`` are stubs on PATH: the stub curl writes a fake
 installer that lays out a gateway install (or fails, or leaves out the JRE),
-and the stub systemctl records what it was asked to do. The API port check is
-real: a test that wants success listens on a free localhost port.
+and the stub systemctl records what it was asked to do. A bare TCP listener
+exercises the real API probe and rollback without an IB Gateway.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,9 +32,19 @@ _STUBS = {
 echo "$*" >> "$STUB_LOG"
 case "$1" in
   cat) [ "${UNIT_INSTALLED:-1}" = 1 ] ;;
-  list-units) printf '%s' "${BUSY_UNITS:-}" ;;
+  list-units)
+    [ "${ENUM_FAIL:-0}" = 0 ] || exit 1
+    if [ "${BUSY_DURING_STAGING:-0}" = 1 ] && [ -e "$HOME/ibgateway.new" ]; then
+      printf '%s\n' "alpha-engine-trader-session.service loaded activating start v2 trader"
+    else
+      printf '%s' "${BUSY_UNITS:-}"
+    fi
+    ;;
   start|stop) exit 0 ;;
 esac
+""",
+    "passing-probe": """#!/bin/bash
+[ "$#" = 4 ] && [ "$1 $2 $3" = "-m executor.ibgateway_health --api-ready" ]
 """,
     "curl": """#!/bin/bash
 out=""
@@ -82,6 +93,9 @@ def box(tmp_path: Path) -> dict:
     log = tmp_path / "systemctl.log"
     env = {
         **os.environ,
+        "HOME": str(home),
+        "PYTHONPATH": str(SCRIPT.parents[1]),
+        "UPGRADE_IBGW_PYTHON": sys.executable,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "UPGRADE_IBGW_HOME": str(home),
         "STUB_LOG": str(log),
@@ -90,10 +104,9 @@ def box(tmp_path: Path) -> dict:
     return {"home": home, "env": env, "log": log}
 
 
-def _run(box: dict, *args: str, port_wait: int | None = 1, **env: str) -> subprocess.CompletedProcess[str]:
+def _run(box: dict, *args: str, ready_wait: int = 4, **env: str) -> subprocess.CompletedProcess[str]:
     script = SCRIPT.read_text()
-    if port_wait is not None:
-        script = script.replace("PORT_WAIT_S=120", f"PORT_WAIT_S={port_wait}")
+    script = script.replace("READY_WAIT_S=120", f"READY_WAIT_S={ready_wait}")
     copy = box["home"].parent / "upgrade.sh"
     copy.write_text(script)
     return subprocess.run(
@@ -111,10 +124,8 @@ def _backups(home: Path) -> list[str]:
 
 
 def test_success_swaps_in_the_new_build_and_keeps_a_backup(box: dict) -> None:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        result = _run(box, API_PORT=str(listener.getsockname()[1]))
+    probe = box["home"].parent / "bin" / "passing-probe"
+    result = _run(box, UPGRADE_IBGW_PYTHON=str(probe))
     assert result.returncode == 0, result.stderr
     home = box["home"]
     assert (home / "ibgateway" / "jars" / "jts4launch-1054.jar").exists()
@@ -129,8 +140,12 @@ def test_success_swaps_in_the_new_build_and_keeps_a_backup(box: dict) -> None:
     assert calls.index("stop ibgateway") < calls.index("start ibgateway")
 
 
-def test_a_port_that_never_opens_restores_the_old_install(box: dict) -> None:
-    result = _run(box)
+def test_an_open_port_without_an_api_handshake_restores_the_old_install(box: dict) -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = _run(box, API_PORT=str(listener.getsockname()[1]))
+    assert "API handshake" in result.stderr
     assert result.returncode != 0
     home = box["home"]
     assert (home / "ibgateway" / "marker").read_text() == "old install"
@@ -150,7 +165,7 @@ def test_a_bad_install_never_touches_the_live_gateway(box: dict, failure: dict) 
     assert "stop ibgateway" not in box["log"].read_text()
 
 
-def test_refuses_while_a_trading_unit_runs_unless_forced(box: dict) -> None:
+def test_refuses_while_a_trading_unit_runs(box: dict) -> None:
     busy = "alpha-engine-trader-session.service loaded active running v2 trader\n"
     result = _run(box, BUSY_UNITS=busy)
     assert result.returncode != 0
@@ -158,11 +173,20 @@ def test_refuses_while_a_trading_unit_runs_unless_forced(box: dict) -> None:
     assert (box["home"] / "ibgateway" / "marker").exists()
     assert "stop ibgateway" not in box["log"].read_text()
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        forced = _run(box, "--force", BUSY_UNITS=busy, API_PORT=str(listener.getsockname()[1]))
-    assert forced.returncode == 0, forced.stderr
+def test_refuses_when_systemd_cannot_enumerate_units(box: dict) -> None:
+    result = _run(box, ENUM_FAIL="1")
+    assert result.returncode != 0
+    assert "could not enumerate" in result.stderr
+    assert "stop ibgateway" not in box["log"].read_text()
+
+
+def test_rechecks_after_staging_before_stopping_the_gateway(box: dict) -> None:
+    result = _run(box, BUSY_DURING_STAGING="1")
+    assert result.returncode != 0
+    assert "staged build 1054" in result.stdout
+    assert "alpha-engine-trader-session.service" in result.stderr
+    assert (box["home"] / "ibgateway" / "marker").exists()
+    assert "stop ibgateway" not in box["log"].read_text()
 
 
 def test_first_install_without_a_unit_installs_and_says_what_is_next(box: dict) -> None:
