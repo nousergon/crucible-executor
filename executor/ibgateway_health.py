@@ -182,7 +182,7 @@ def desupport_watch(ib: object, *, alert: Alert | None = None) -> Generator[None
             report_ib_warning(code, message, alert=alert)
 
 
-def _ibc_log_tail(log_dir: Path | None) -> tuple[Path, str] | None:
+def read_ibc_log_tail(log_dir: Path | None) -> tuple[Path, str] | None:
     directory = IBC_LOG_DIR if log_dir is None else log_dir
     try:
         logs = [path for path in directory.iterdir() if path.is_file()]
@@ -200,7 +200,7 @@ def _ibc_log_tail(log_dir: Path | None) -> tuple[Path, str] | None:
 
 def retired_build_in_ibc_log(log_dir: Path | None = None) -> bool:
     """Whether the bounded tail of the newest IBC log shows a retired build."""
-    log = _ibc_log_tail(log_dir)
+    log = read_ibc_log_tail(log_dir)
     return log is not None and RETIRED_BUILD_TEXT in log[1]
 
 
