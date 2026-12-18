@@ -145,6 +145,7 @@ def test_publish_ops_alert_passes_a_dedup_window(_mock_fd):
 
 @patch("executor.notifier.get_flow_doctor")
 def test_publish_ops_alert_routes_telegram_via_flow_doctor(mock_get_fd):
+    """A Telegram-only send does not confirm the krepis dedup key."""
     from nousergon_lib import alerts
 
     from executor.notifier import publish_ops_alert
@@ -154,7 +155,7 @@ def test_publish_ops_alert_routes_telegram_via_flow_doctor(mock_get_fd):
     mock_fd.last_dispatched.return_value = True
     mock_get_fd.return_value = mock_fd
     with patch.object(alerts, "publish", return_value=alerts.PublishResult()) as publish_mock:
-        assert publish_ops_alert(
+        assert not publish_ops_alert(
             "turnover breach",
             severity="ERROR",
             source="alpha-engine/executor/turnover_tripwire.py",
