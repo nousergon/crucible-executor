@@ -158,3 +158,11 @@ def test_failed_broker_session_page_names_retired_gateway(
     box = _Box(journal="BrokerSessionUnavailableError: broker_session_unavailable: connection refused")
     assert tuf.main([tuf.SESSION_UNIT], run=box, now=NOW) == 0
     assert ibgateway_health.HUMAN_ACTION_RETIRED_BUILD in published[0]["message"]
+
+
+def test_a_failed_warmup_page_names_the_session_retry_and_verification() -> None:
+    """alpha-engine-config-I15808: the 09:00 warm-up runs the session's own build."""
+    now = dt.datetime(2026, 12, 18, 14, 2, tzinfo=dt.UTC)
+    warmup = tuf.build_message(tuf.WARMUP_UNIT, {}, "tail", now)
+    assert "The 09:30 ET session retries provisioning and the pinned venv build" in warmup
+    assert "verify that the 09:30 ET session writes its run record and order book" in warmup
