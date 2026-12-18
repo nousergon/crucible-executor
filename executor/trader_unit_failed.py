@@ -33,6 +33,7 @@ import sys
 from collections.abc import Callable, Sequence
 from zoneinfo import ZoneInfo
 
+from executor.ibgateway_health import gateway_human_action
 from executor.notifier import publish_ops_alert
 
 logger = logging.getLogger(__name__)
@@ -111,15 +112,19 @@ def build_message(unit: str, state: dict[str, str], tail: str, now: dt.datetime)
     """One ops alert: the unit, how it ended, the tail, Auto-fix and Resolution."""
     local = now.astimezone(_NEW_YORK)
     ended = state.get("ExecMainExitTimestamp") or "unknown"
+    resolution = (
+        "Resolution: read the tail below, fix the cause (provisioning, the "
+        "pinned venv build or the trader); the unit's next scheduled run shows whether the fix held."
+    )
+    if unit == SESSION_UNIT and "BrokerSessionUnavailableError: broker_session_unavailable:" in tail:
+        resolution = gateway_human_action(resolution)
     return (
         f"*v2 trader unit FAILED: {unit}*\n"
         f"ActiveState={state.get('ActiveState', '?')} Result={state.get('Result', '?')} "
         f"ExecMainStatus={state.get('ExecMainStatus', '?')} ended {ended} "
         f"(noticed {local.strftime('%Y-%m-%d %H:%M %Z')})\n"
         f"Auto-fix: {_auto_fix(unit)}\n"
-        "Resolution: read the tail below, fix the cause (provisioning, the "
-        "pinned venv build or the trader); the unit's next "
-        "scheduled run shows whether the fix held.\n"
+        f"{resolution}\n"
         f"Last {TAIL_LINES} journal lines:\n"
         f"```\n{tail}\n```"
     )

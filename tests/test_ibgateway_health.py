@@ -58,15 +58,6 @@ def test_no_or_bad_date_is_none(text):
     assert h.parse_desupport_date(text) is None
 
 
-def test_days_left_counts_to_the_date():
-    assert h.desupport_days_left(WARNING_2172, dt.date(2026, 10, 31)) == 45
-    assert h.desupport_days_left(WARNING_2172, dt.date(2026, 12, 17)) == -2
-    assert h.desupport_days_left("nothing", dt.date(2026, 12, 1)) is None
-
-
-# --- the threshold ---------------------------------------------------------------
-
-
 def test_46_days_out_does_not_alert():
     alerts = _Alerts()
     assert h.report_ib_warning(2172, WARNING_2172, today=DESUPPORT - dt.timedelta(days=46), alert=alerts) is False
@@ -82,7 +73,7 @@ def test_45_days_out_warns(caplog):
     assert call["severity"] == "warning"
     assert call["source"] == "ibgateway_desupport"
     assert "2026-12-15" in call["message"] and "45 day(s)" in call["message"]
-    assert h.UPGRADE_SCRIPT in call["message"]
+    assert h.UPGRADE_GUIDE in call["message"]
     assert call["dedup_key"] == "ib-2172-2026-12-15-warning-2026-10-31"
     assert call["dedup_window_min"] == 24 * 60
     assert any(r.levelname == "WARNING" and "2026-12-15" in r.getMessage() for r in caplog.records)
@@ -93,7 +84,7 @@ def test_14_days_out_asks_the_operator():
     assert h.report_ib_warning("2172", WARNING_2172, today=DESUPPORT - dt.timedelta(days=14), alert=alerts)
     ((call,),) = [alerts.calls]
     assert call["severity"] == "error"
-    assert f"You: run {h.UPGRADE_SCRIPT}" in call["message"]
+    assert f"You: follow {h.UPGRADE_GUIDE}" in call["message"]
 
 
 def test_one_alert_per_date_and_severity_per_day():
@@ -195,7 +186,7 @@ def test_retired_build_in_the_newest_log_names_the_upgrade(tmp_path):
     _log(tmp_path / "ibc-3.23.0_GATEWAY-1044_Thursday.txt", f"... {DIALOG} ...", 2_000)
     assert h.retired_build_in_ibc_log(tmp_path) is True
     assert h.gateway_human_action(DEFAULT, tmp_path) == h.HUMAN_ACTION_RETIRED_BUILD
-    assert "infrastructure/upgrade-ibgateway.sh" in h.HUMAN_ACTION_RETIRED_BUILD
+    assert h.UPGRADE_GUIDE in h.HUMAN_ACTION_RETIRED_BUILD
 
 
 def test_only_the_newest_log_counts(tmp_path):

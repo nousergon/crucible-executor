@@ -262,7 +262,7 @@ def test_a_retired_gateway_build_names_the_upgrade(tmp_path: Path) -> None:
         ibc_log_dir=logs,
     )
     ((text, _),) = sent.calls
-    assert "run infrastructure/upgrade-ibgateway.sh on the trader box" in text
+    assert "follow the IB Gateway instructions in DOCS.md on the trader box" in text
     assert "check the gateway login" not in text
 
 

@@ -117,7 +117,6 @@ AFTER_CLOSE = (
 #: This alert's own IB API client id, set in its units. Never one the trader
 #: uses (:func:`_refused_client_ids`) and never v1's 1-3.
 CLIENT_ID_VAR = "CRUCIBLE_V2_ALERT_IB_CLIENT_ID"
-READ_ONLY_ALERT_CLIENT_ID = 44
 _V1_CLIENT_IDS = frozenset({1, 2, 3})
 _TRADER_CLIENT_ID_VARS = ("CRUCIBLE_TRADER_IB_CLIENT_ID", "CRUCIBLE_TRADER_IB_MASTER_CLIENT_ID")
 #: IB Gateway's PAPER API port; the trader refuses any other.

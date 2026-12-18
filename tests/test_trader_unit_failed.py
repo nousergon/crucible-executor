@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import subprocess
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -145,3 +146,15 @@ def test_a_failed_session_page_names_the_watchdog_and_others_do_not() -> None:
     assert "Auto-fix: the session watchdog restarts the session" in session
     reconcile = tuf.build_message("alpha-engine-trader-reconcile.service", {}, "tail", now)
     assert "Auto-fix: none." in reconcile and "watchdog" not in reconcile
+
+
+def test_failed_broker_session_page_names_retired_gateway(
+    published: list[dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from executor import ibgateway_health
+
+    (tmp_path / "ibc.log").write_text("This version is no longer supported")
+    monkeypatch.setattr(ibgateway_health, "IBC_LOG_DIR", tmp_path)
+    box = _Box(journal="BrokerSessionUnavailableError: broker_session_unavailable: connection refused")
+    assert tuf.main([tuf.SESSION_UNIT], run=box, now=NOW) == 0
+    assert ibgateway_health.HUMAN_ACTION_RETIRED_BUILD in published[0]["message"]

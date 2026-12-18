@@ -404,6 +404,8 @@ def publish_ops_alert(
         sns=True,
         telegram=False,
         dedup_key=dedup_key,
+        # The flow-doctor route can still deliver after an SNS failure.
+        raise_on_total_failure=False,
         **window,
     )
     delivered = result.sns.ok or result.telegram.ok or result.dedup_skipped
