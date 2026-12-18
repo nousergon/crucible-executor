@@ -16,12 +16,14 @@ import contextlib
 import logging
 import math
 import socket
+import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterable
 from datetime import datetime
 
 from ib_insync import IB, MarketOrder, Stock
 
+from executor.ibgateway_health import desupport_watch, gateway_human_action
 from executor.retry import retry
 
 logger = logging.getLogger(__name__)
@@ -83,7 +85,7 @@ def gateway_port_listening(host: str, port: int, timeout_s: float = 2.0) -> bool
         return False
 
 
-def fill_commission_usd(fills) -> float | None:
+def fill_commission_usd(fills: Iterable[object] | None) -> float | None:
     """Σ of the per-execution commission IB reports on ``fills``, or None.
 
     ``None`` and ``0.0`` are DIFFERENT facts and must not render identically:
@@ -160,7 +162,7 @@ class _ReadinessRoundFilter(logging.Filter):
 
 
 @contextlib.contextmanager
-def _ib_client_errors_as_transient():
+def _ib_client_errors_as_transient() -> Generator[None]:
     """Attach :class:`_ReadinessRoundFilter` to the IB client's loggers for
     the duration of the block, and always detach it."""
     flt = _ReadinessRoundFilter()
@@ -182,7 +184,7 @@ class IBKRClient:
         client_id: int = 1,
         reconnect_attempts: int = 3,
         ready_timeout_s: float | None = None,
-    ):
+    ) -> None:
         """Connect to IB Gateway.
 
         ``ready_timeout_s`` (opt-in): first wait up to this many seconds for
@@ -238,7 +240,8 @@ class IBKRClient:
             # idempotent on a fresh/clean IB object; clears half-open state
             # left by a timed-out handshake so the reconnect's clientId is free
             self.ib.disconnect()
-            self.ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
+            with desupport_watch(self.ib):
+                self.ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
             if not self.ib.isConnected():
                 raise RuntimeError("IB Gateway connect returned but isConnected() is False")
 
@@ -276,7 +279,7 @@ class IBKRClient:
         start = monotonic()
         errors: list[tuple[int, str]] = []
 
-        def _on_error(_req_id, code, message, *_rest) -> None:
+        def _on_error(_req_id: int, code: int, message: str, *_rest: object) -> None:
             errors.append((code, message))
 
         error_event = getattr(self.ib, "errorEvent", None)
@@ -302,9 +305,11 @@ class IBKRClient:
                         f"gateway_not_ready: IB Gateway at {self._host}:{self._port} was not ready "
                         f"after {elapsed:.0f}s ({attempts} probe(s), budget {budget_s:.0f}s). "
                         f"Last state: {not_ready}. Ready means the API port is open AND the "
-                        "gateway has logged in past the paper-trading disclaimer; a cold start "
-                        "that never gets there needs the gateway (ibgateway.service / IBC) "
-                        "looked at on the box."
+                        "gateway has logged in past the paper-trading disclaimer. "
+                        + gateway_human_action(
+                            "A cold start that never gets there needs the gateway "
+                            "(ibgateway.service / IBC) looked at on the box."
+                        )
                     )
                     # The rounds' own IB client errors were demoted to WARNING,
                     # so this ERROR is what carries the real failure to the
@@ -331,10 +336,11 @@ class IBKRClient:
             return f"API port {self._port} not listening yet (gateway still starting)"
         self.ib.disconnect()  # clean slate, so the clientId is free
         try:
-            self.ib.connect(
-                self._host, self._port, clientId=self._client_id,
-                timeout=GATEWAY_CONNECT_TIMEOUT_SECONDS,
-            )
+            with desupport_watch(self.ib):
+                self.ib.connect(
+                    self._host, self._port, clientId=self._client_id,
+                    timeout=GATEWAY_CONNECT_TIMEOUT_SECONDS,
+                )
         except (ConnectionError, TimeoutError) as exc:
             self.ib.disconnect()
             if _saw_disclaimer(errors):
@@ -540,7 +546,7 @@ class IBKRClient:
             logger.warning(f"Could not qualify contract for {ticker}: {e}")
             return None
 
-        def _valid(v) -> float | None:
+        def _valid(v: float | None) -> float | None:
             return float(v) if (v is not None and math.isfinite(v) and v > 0) else None
 
         self.ib.reqMarketDataType(3)  # 3 = delayed (free); avoids Error 10089 on paper accounts
@@ -732,18 +738,20 @@ class IBKRClient:
 
     # ── Peak NAV ──────────────────────────────────────────────────────────────
 
-    def get_peak_nav(self, db_conn) -> float:
+    def get_peak_nav(self, db_conn: sqlite3.Connection | None) -> float:
         """
         Return the highest portfolio NAV recorded in trades.db.
         Used for drawdown circuit breaker.
-        Falls back to current NAV if no history.
+        Falls back to current NAV if no history (or no database).
         """
+        if db_conn is None:
+            return self.get_portfolio_nav()
         row = db_conn.execute("SELECT MAX(portfolio_nav_at_order) FROM trades").fetchone()
         if row and row[0]:
             return float(row[0])
         return self.get_portfolio_nav()
 
-    def cancel_all_orders(self):
+    def cancel_all_orders(self) -> None:
         """Cancel all open orders for this account."""
         self.ensure_connected()
         self.ib.reqGlobalCancel()
@@ -814,7 +822,7 @@ class IBKRClient:
                 pending += remaining
         return pending
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         self.ib.disconnect()
         logger.info("Disconnected from IB Gateway")
 
@@ -827,7 +835,7 @@ class SimulatedIBKRClient:
     correct mark-to-market NAV (cash + position values at current prices).
     """
 
-    def __init__(self, prices: dict[str, float], nav: float = 1_000_000.0):
+    def __init__(self, prices: dict[str, float], nav: float = 1_000_000.0) -> None:
         self._prices = prices  # {ticker: price} — swapped per date by backtester
         self._cash = nav
         self._positions: dict = {}
@@ -852,7 +860,7 @@ class SimulatedIBKRClient:
             }
         return enriched
 
-    def get_peak_nav(self, conn) -> float:
+    def get_peak_nav(self, conn: object) -> float:
         return self._peak_nav
 
     def get_current_price(self, ticker: str) -> float | None:
@@ -899,5 +907,5 @@ class SimulatedIBKRClient:
         """No-op — simulated client is always connected."""
         pass
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         pass

@@ -144,12 +144,14 @@ def main(
     moment = now or dt.datetime.now(dt.UTC)
     message = build_message(unit, unit_state(unit, run), journal_tail(unit, run), moment)
     day = moment.astimezone(_NEW_YORK).date().isoformat()
-    publish_ops_alert(
+    delivered = publish_ops_alert(
         message,
         severity="error",
         source="alpha-engine/executor/trader_unit_failed.py",
         dedup_key=f"trader-unit-failed:{unit}:{day}",
     )
+    if not delivered:
+        return 1
     logger.info("trader unit failure alert published for %s", unit)
     return 0
 

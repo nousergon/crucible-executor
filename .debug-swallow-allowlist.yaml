@@ -65,7 +65,7 @@ entries:
 
   # ── Connection teardown (ibkr.py, price_monitor.py, polygon_price_monitor.py, daemon.py) ──
   - path: executor/ibkr.py
-    line: 562
+    line: 568
     reason: >-
       cancelMktData teardown failure. No recording surface -- connection
       teardown must never block the caller.
@@ -114,7 +114,7 @@ entries:
 
   # ── flow-doctor transport fallback (notifier.py) ─────────────────────────
   - path: executor/notifier.py
-    line: 328
+    line: 330
     reason: >-
       flow-doctor's own notify_event transport failed. No recording
       surface -- transport carve-out with an explicit fallback path

@@ -182,29 +182,22 @@ sudo yum update -y && sudo yum install -y git xorg-x11-server-Xvfb
 
 IB Gateway requires a display (even on a headless server). Xvfb provides a virtual one.
 
-### Download IB Gateway
+### Install or upgrade IB Gateway
 
-Download the **standalone** Linux installer from the IBKR website — search for "IB Gateway standalone download". At time of writing, version 10.44 is tested and working.
+Install IBC first (section 6): the script reads IBC's `TWS_MAJOR_VRSN` from `~/ibc/gatewaystart.sh`. Then, on the box:
 
 ```bash
-chmod +x ibgateway-standalone-linux-x64.sh
-./ibgateway-standalone-linux-x64.sh -q -dir ~/ibgateway
+sudo bash /home/ec2-user/alpha-engine/infrastructure/upgrade-ibgateway.sh
 ```
 
-This installs into `~/ibgateway/` and places a bundled JRE under `~/.local/share/i4j_jres/`. **Always use this bundled JRE** — IB Gateway requires Azul Zulu 17 and will fail with system Java.
+[`infrastructure/upgrade-ibgateway.sh`](infrastructure/upgrade-ibgateway.sh) handles both the first install and every later upgrade. It refuses to run if any `alpha-engine-*` unit is active, activating or reloading, or if systemd cannot enumerate the units. Quiesce these units (including timers) for the maintenance window. The script checks again after staging, immediately before stopping the gateway. It downloads IBKR's **latest-standalone** installer and installs it into a staging directory, `~/ibgateway.new`. It checks that the staged install has `jars`, `.install4j`, `ibgateway.vmoptions` and `jre/bin/java`. Only after that check does it stop `ibgateway.service`. It then moves the live `~/ibgateway` to `~/ibgateway.<old build>-old.<epoch>` and never deletes it. Next it moves the staged install into place, links `~/ibgateway/<TWS_MAJOR_VRSN>/{jars,.install4j,ibgateway.vmoptions}` for IBC, records the bundled JRE (`~/ibgateway/jre`) in `.install4j/pref_jre.cfg` and `inst_jre.cfg`, starts the gateway, and allows up to 120 s for a read-only paper-account API handshake (using the market-notice client ID). If the handshake fails, it rolls back. The new install goes to `~/ibgateway.failed.<epoch>`, the previous install is restored, the gateway restarts on it, and the script exits non-zero with the IBC log tail. On a first install with no `ibgateway.service` yet, the script installs the gateway, skips the stop and start, and tells you to set up the unit (section 7).
 
-Find the bundled JRE path:
-```bash
-find ~/.local/share/i4j_jres -name java -type f
-```
+Two details the script handles that a hand install gets wrong:
 
-Create the version symlink directory IBC expects:
-```bash
-mkdir -p ~/ibgateway/1044
-ln -s ~/ibgateway/jars ~/ibgateway/1044/jars
-ln -s ~/ibgateway/.install4j ~/ibgateway/1044/.install4j
-ln -s ~/ibgateway/ibgateway.vmoptions ~/ibgateway/1044/ibgateway.vmoptions
-```
+- **IBC's version directory does not follow the build.** `TWS_MAJOR_VRSN` stays at the number IBC was first configured with (1044 on the reference box); the symlinks point it at whatever build is installed. Do not edit `TWS_MAJOR_VRSN` on an upgrade.
+- **The installer records a JRE path it then deletes.** It unpacks a temporary JRE, writes that path into `.install4j`, and removes it, so IBC fails with "Can't find suitable Java installation". The script rewrites both files to the bundled `~/ibgateway/jre`. Never point IB Gateway at system Java.
+
+**When to run it.** IBKR retires old gateway builds. Weeks ahead, every API session gets IB warning 2172 ("... will be desupported on YYYYMMDD"); the executor alerts on it from 45 days out and asks for the upgrade from 14 days out (`executor/ibgateway_health.py`). After the date, the login dialog says "... is no longer supported", the API port never opens, and the gateway-wait failure names this script in its `HUMAN ACTION` line.
 
 ---
 
@@ -243,7 +236,7 @@ TWS_PATH=/home/ec2-user
 JAVA_PATH=          # leave blank — use bundled JRE via pref_jre.cfg
 ```
 
-IBC discovers the bundled JRE via a `pref_jre.cfg` file written by the installer. Leaving `JAVA_PATH` blank lets IBC find it automatically. Do **not** point this at system Java.
+IBC discovers the bundled JRE via `.install4j/pref_jre.cfg`, which `infrastructure/upgrade-ibgateway.sh` writes (section 5). Leaving `JAVA_PATH` blank lets IBC find it automatically. Do **not** point this at system Java.
 
 ---
 

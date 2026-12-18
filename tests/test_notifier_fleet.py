@@ -129,6 +129,18 @@ def test_publish_ops_alert_sns_only_when_flow_doctor_inactive(_mock_fd):
     publish_mock.assert_called_once()
     assert publish_mock.call_args.kwargs["telegram"] is False
     assert publish_mock.call_args.kwargs["dedup_key"] == "k1"
+    assert "dedup_window_min" not in publish_mock.call_args.kwargs  # the library default stands
+
+
+@patch("executor.notifier.get_flow_doctor", return_value=None)
+def test_publish_ops_alert_passes_a_dedup_window(_mock_fd):
+    from nousergon_lib import alerts
+
+    from executor.notifier import publish_ops_alert
+
+    with patch.object(alerts, "publish") as publish_mock:
+        publish_ops_alert("ib 2172", severity="warning", source="t", dedup_key="k2", dedup_window_min=1440)
+    assert publish_mock.call_args.kwargs["dedup_window_min"] == 1440
 
 
 @patch("executor.notifier.get_flow_doctor")
@@ -139,9 +151,10 @@ def test_publish_ops_alert_routes_telegram_via_flow_doctor(mock_get_fd):
 
     mock_fd = MagicMock()
     mock_fd.notify_event.return_value = "rid-1"
+    mock_fd.last_dispatched.return_value = True
     mock_get_fd.return_value = mock_fd
-    with patch.object(alerts, "publish") as publish_mock:
-        publish_ops_alert(
+    with patch.object(alerts, "publish", return_value=alerts.PublishResult()) as publish_mock:
+        assert publish_ops_alert(
             "turnover breach",
             severity="ERROR",
             source="alpha-engine/executor/turnover_tripwire.py",

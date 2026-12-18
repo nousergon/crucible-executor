@@ -173,6 +173,7 @@ def _notify(kind: m.Kind, store: Store, tmp_path: Path, *, now: dt.datetime, ses
     pull = kw.pop("pull", PULLED)
     origin_main = kw.pop("origin_main", "93564d6aaa")
     boot_pull_log = kw.pop("boot_pull_log", tmp_path / "no-boot-pull.log")
+    ibc_log_dir = kw.pop("ibc_log_dir", tmp_path / "no-ibc-logs")
     outcome = m.notify(
         kind,
         store,
@@ -184,6 +185,7 @@ def _notify(kind: m.Kind, store: Store, tmp_path: Path, *, now: dt.datetime, ses
         send=sent,
         sent_dir=tmp_path,
         boot_pull_log=boot_pull_log,
+        ibc_log_dir=ibc_log_dir,
     )
     return outcome, sent
 
@@ -242,6 +244,33 @@ def test_a_failure_at_the_open_is_a_cross_with_the_footer(tmp_path: Path) -> Non
     for footer in ("*Impact:*", "*Auto-fix:*", "*You:*"):
         assert footer in text
     assert text.rstrip().endswith(m.CONSOLE_URL)
+
+
+def test_a_retired_gateway_build_names_the_upgrade(tmp_path: Path) -> None:
+    """alpha-engine-config-I16299: the newest IBC log shows IB's "no longer
+    supported" dialog, so the open notice's action is the upgrade script."""
+    logs = tmp_path / "ibc-logs"
+    logs.mkdir()
+    (logs / "ibc.txt").write_text("The version of the application you are running, 1044.1g, is no longer supported.")
+    _, sent = _notify(
+        "open",
+        _store(OPEN_DOCS),
+        tmp_path,
+        now=OPEN_AT,
+        session=RUNNING,
+        error="ConnectionRefusedError: x",
+        ibc_log_dir=logs,
+    )
+    ((text, _),) = sent.calls
+    assert "run infrastructure/upgrade-ibgateway.sh on the trader box" in text
+    assert "check the gateway login" not in text
+
+
+def test_a_gateway_failure_without_the_dialog_keeps_the_login_action(tmp_path: Path) -> None:
+    _, sent = _notify("open", _store(OPEN_DOCS), tmp_path, now=OPEN_AT, session=RUNNING, error="TimeoutError: x")
+    ((text, _),) = sent.calls
+    assert "Check the gateway login on the trading box." in text
+    assert "upgrade-ibgateway" not in text
 
 
 def test_a_failed_code_pull_is_a_cross(tmp_path: Path) -> None:
