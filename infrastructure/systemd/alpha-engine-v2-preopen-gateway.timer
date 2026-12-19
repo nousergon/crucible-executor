@@ -2,8 +2,13 @@
 Description=Catch up the IB Gateway port check after a same-day late boot
 
 [Timer]
-# Try as soon as the boot timer is installed and started. The service
-# defers to OnBootSec when there is still time for the gateway to start.
+# OnStartupSec counts from when systemd started, which on this system
+# manager is boot. 1us has always passed by the time boot-pull starts this
+# timer, and systemd fires an already-passed monotonic trigger as soon as
+# the timer starts: so this is a check at timer start, at boot or on any
+# later (re)start of the timer, never a fixed delay after boot. The service
+# reads the box's uptime and defers to OnBootSec when there is still time
+# for the gateway to start before the close.
 OnStartupSec=1us
 OnBootSec=10min
 AccuracySec=1us
