@@ -119,7 +119,8 @@ nousergon-lib[flow-doctor,contracts] @ git+https://github.com/nousergon/nousergo
 # >=0.59.90 (alpha-engine-config-I13152, krepis-PR283): redaction also covers an
 # HTML-escaped `&amp;` separator, a percent-encoded value and the alert footer;
 # the lock takes flow-doctor 0.19.6 (flow-doctor-PR133) with it.
-krepis>=0.59.90
+# >=0.59.165 (krepis-PR385): key-scoped chat cooldown and explicit hold status.
+krepis>=0.59.165
 # portfolio_optimizer (PR 1 of portfolio-optimizer-260511 arc): cvxpy solves the
 # constrained mean-variance program (MVO + L1 turnover + SOC vol-target);
 # scikit-learn provides Ledoit-Wolf covariance shrinkage. Both are optional at
