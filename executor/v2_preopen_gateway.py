@@ -21,8 +21,15 @@ from krepis.trading_calendar import is_trading_day, session_close_et
 
 from executor.ibgateway_health import GENERIC_GATEWAY_ACTION, gateway_human_action
 from executor.ibkr import gateway_port_listening
-from executor.session_schedule import NEW_YORK, read_boot_grace, read_schedule, run_systemd
-from executor.v2_market_alert import GATEWAY_UNIT, PAPER_PORT, Runner, booted_at, unit_state
+from executor.session_schedule import (
+    NEW_YORK,
+    SystemdReadError,
+    boot_uptime,
+    read_boot_grace,
+    read_schedule,
+    run_systemd,
+)
+from executor.v2_market_alert import GATEWAY_UNIT, PAPER_PORT, Runner, unit_state
 
 logger = logging.getLogger(__name__)
 
@@ -89,30 +96,44 @@ def _at(day: dt.date, time_of_day: dt.time) -> dt.datetime:
 
 
 def decide(
-    now_after_probe: dt.datetime,
-    boot_time: dt.datetime | None,
+    uptime_after_probe: dt.timedelta,
     port_open: bool,
     last_tick: bool,
-    boot_grace: dt.timedelta,
+    boot_grace: dt.timedelta | None,
 ) -> Literal["page", "wait", "ok"]:
-    """Decide using the time at which the probe actually finished."""
+    """Decide on the boot clock as it read when the probe finished.
+
+    An unreadable boot grace (``None``) never holds a page: unknown is not booting.
+    """
     if port_open:
         return "ok"
-    if not last_tick and boot_time is not None and now_after_probe - boot_time < boot_grace:
+    if not last_tick and boot_grace is not None and uptime_after_probe < boot_grace:
         return "wait"
     return "page"
 
 
+def _boot_grace(run: Runner) -> tuple[dt.timedelta | None, str]:
+    """The effective ``OnBootSec``, or ``None`` and why systemd could not say."""
+    try:
+        return read_boot_grace(run), ""
+    except SystemdReadError as exc:
+        return None, f"boot grace unreadable: {exc}"[:200]
+
+
 def alert_message(
-    day: str, *, at: str, waited_s: float, gateway_unit: str, boot_catchup: bool, opening: dt.datetime,
+    day: str, *, at: str, waited_s: float, gateway_unit: str, since_boot: dt.timedelta | None,
+    opening: dt.datetime,
 ) -> str:
+    """``since_boot`` is set for the boot activation. Its timer also fires when it is
+    started on a box that booted hours ago, so the text states the measured uptime
+    rather than calling every activation a late boot."""
+    if since_boot is None:
+        timing = "before the open"
+        impact = f"The {opening.astimezone(NEW_YORK):%H:%M} v2 trader session will fail if this port stays closed."
+    else:
+        timing = f"{since_boot // dt.timedelta(minutes=1)} min after boot"
+        impact = "The running session or its watchdog may need to reconnect."
     action = gateway_human_action(GENERIC_GATEWAY_ACTION)
-    timing = "after a late boot" if boot_catchup else "before the open"
-    impact = (
-        "The running session or its watchdog may need to reconnect."
-        if boot_catchup
-        else f"The {opening.astimezone(NEW_YORK):%H:%M} v2 trader session will fail if this port stays closed."
-    )
     return (
         f"*IB Gateway API port closed {timing} — {day}*\n"
         f"{HOST}:{PAPER_PORT} accepted no connection for {waited_s:.0f} s at {at} ET; "
@@ -151,6 +172,7 @@ def check(
     run: Runner = run_systemd,
     wait: Callable[[Probe], tuple[bool, float]] = wait_for_port,
     sleep: Callable[[float], None] = time.sleep,
+    uptime: Callable[[], dt.timedelta] = boot_uptime,
 ) -> Result:
     """Check on a watchdog tick or once after a late boot."""
     start = now().astimezone(NEW_YORK)
@@ -172,26 +194,22 @@ def check(
         return Result("outside_window", day)
 
     last_tick = boot_catchup or start >= schedule.final_tick
-    booted = None
-    grace = dt.timedelta()
+    grace: dt.timedelta | None = None
+    unread = ""
     if boot_catchup:
         # The early activation covers boots whose normal grace would expire
         # at or after the close. Otherwise the OnBootSec activation owns it.
-        booted = booted_at(run)
-        grace = read_boot_grace(run)
-        if booted is not None and start < booted + grace < close:
+        grace, unread = _boot_grace(run)
+        remaining = None if grace is None else grace - uptime()
+        if remaining is not None and dt.timedelta() < remaining and start + remaining < close:
             return Result("booting", day)
 
     is_open, waited = wait(probe)
     observed_at = now().astimezone(NEW_YORK)
+    since_boot = uptime()
     if not is_open and not last_tick:
-        try:
-            booted = booted_at(run)
-        except (OSError, subprocess.TimeoutExpired):
-            logger.debug("Unable to read systemd boot time", exc_info=True)
-        if booted is not None:
-            grace = read_boot_grace(run)
-    decision = decide(observed_at, booted, is_open, last_tick, grace)
+        grace, unread = _boot_grace(run)
+    decision = decide(since_boot, is_open, last_tick, grace)
     if decision == "ok":
         return Result("open", day, waited_s=round(waited, 1))
     if decision == "wait":
@@ -204,7 +222,7 @@ def check(
         gateway = "unknown"
     text = alert_message(
         day, at=f"{observed_at:%H:%M}", waited_s=waited, gateway_unit=gateway,
-        boot_catchup=boot_catchup, opening=schedule.session_open,
+        since_boot=since_boot if boot_catchup else None, opening=schedule.session_open,
     )
     key = f"preopen-gateway-port-closed-{day}"
     delivered, detail = _send(alert, text, key)
@@ -214,7 +232,7 @@ def check(
         delivered, detail = _send(alert, text, key)
     return Result(
         "alerted" if delivered else "alert_failed", day,
-        waited_s=round(waited, 1), gateway_unit=gateway, detail=detail,
+        waited_s=round(waited, 1), gateway_unit=gateway, detail="; ".join(filter(None, (unread, detail))),
     )
 
 
