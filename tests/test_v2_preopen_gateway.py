@@ -43,6 +43,16 @@ def _effective_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(g, "read_boot_grace", lambda _: dt.timedelta(minutes=10))
 
 
+@pytest.fixture(autouse=True)
+def _boot_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep the boot-hold marker off the real box path; one boot id per test."""
+    boot_id = tmp_path / "boot_id"
+    boot_id.write_text("boot-1\n")
+    monkeypatch.setattr(g, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(g, "BOOT_ID_FILE", boot_id)
+    return boot_id
+
+
 GRACE = dt.timedelta(minutes=10)
 
 
@@ -312,7 +322,10 @@ def _timer_file(tmp_path: Path, on_boot: str) -> Path:
 
 @pytest.mark.parametrize(
     ("text", "span"),
-    [("10min", _up(10)), ("1h 30min", _up(90)), ("90s", dt.timedelta(seconds=90)), ("2 minutes", _up(2))],
+    [
+        ("10min", _up(10)), ("1h 30min", _up(90)), ("90s", dt.timedelta(seconds=90)), ("2 minutes", _up(2)),
+        ("600", _up(10)), ("5min 30", dt.timedelta(minutes=5, seconds=30)),
+    ],
 )
 def test_time_spans_read_like_systemd(tmp_path: Path, text: str, span: dt.timedelta) -> None:
     assert default_boot_grace(_timer_file(tmp_path, text)) == span
@@ -321,7 +334,7 @@ def test_time_spans_read_like_systemd(tmp_path: Path, text: str, span: dt.timede
         assert span == dt.timedelta(microseconds=int(declared.stdout.split("us:")[1].split()[0]))
 
 
-@pytest.mark.parametrize("text", ["", "10", "10 fortnights", "10min junk!", "infinity"])
+@pytest.mark.parametrize("text", ["", "10 fortnights", "10min junk!", "infinity", "-5"])
 def test_an_unreadable_time_span_raises_rather_than_guess(tmp_path: Path, text: str) -> None:
     with pytest.raises(ValueError):
         default_boot_grace(_timer_file(tmp_path, text))
@@ -378,6 +391,74 @@ def test_no_grace_at_all_never_holds_a_closed_port_page(monkeypatch: pytest.Monk
     assert result.outcome == "alerted"
     message, _ = send.call_args.args
     assert "boot grace unreadable" in message and "no default either" in message
+
+
+def test_a_drop_in_grace_under_the_default_still_pages_at_its_on_boot_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A drop-in sets OnBootSec=5min and systemd is too slow at both boot activations.
+
+    The first (timer start) holds on the unit file's 10 min. The second, at 5 min,
+    is the boot path's last chance: no later activation runs, so it probes and pages.
+    """
+    monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
+    send = Mock(return_value=True)
+    probe = Mock(return_value=(False, 60.0))
+
+    def activation(uptime: dt.timedelta) -> g.Result:
+        return g.check(
+            boot_catchup=True, now=lambda: _at(42), wait=probe, alert=send, run=_slow_systemd,
+            uptime=lambda: uptime,
+        )
+
+    first = activation(_up(1))
+    assert first.outcome == "booting" and first.detail.startswith("boot grace unreadable")
+    probe.assert_not_called()
+    second = activation(_up(5))
+    assert second.outcome == "alerted"
+    probe.assert_called_once()
+    message, _ = send.call_args.args
+    assert "boot grace unreadable: systemctl show" in message and "default of 10 min" in message
+
+
+def test_a_readable_hold_counts_as_the_boots_first_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """systemd answered at timer start and held; it is slow at OnBootSec: that one still probes."""
+    send = Mock(return_value=True)
+    probe = Mock(return_value=(False, 60.0))
+    first = g.check(boot_catchup=True, now=lambda: _at(42), wait=probe, alert=send, run=_box, uptime=lambda: _up(1))
+    assert first.outcome == "booting"
+    monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
+    second = g.check(
+        boot_catchup=True, now=lambda: _at(42), wait=probe, alert=send, run=_slow_systemd, uptime=lambda: _up(5),
+    )
+    assert second.outcome == "alerted"
+
+
+def test_a_new_boot_may_hold_again(_boot_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
+
+    def activation() -> g.Result:
+        return g.check(
+            boot_catchup=True, now=lambda: _at(42), wait=lambda _: (False, 60.0), alert=Mock(return_value=True),
+            run=_slow_systemd, uptime=lambda: _up(1),
+        )
+
+    assert activation().outcome == "booting"
+    _boot_state.write_text("boot-2\n")
+    assert activation().outcome == "booting"
+
+
+def test_an_unreadable_boot_id_never_holds_on_a_fallback_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
+    monkeypatch.setattr(g, "BOOT_ID_FILE", tmp_path / "missing")
+    assert not g.record_boot_hold(tmp_path / "state", tmp_path / "missing")
+    result = g.check(
+        boot_catchup=True, now=lambda: _at(42), wait=lambda _: (False, 60.0), alert=Mock(return_value=True),
+        run=_slow_systemd, uptime=lambda: _up(1),
+    )
+    assert result.outcome == "alerted"
 
 
 def test_the_boot_clock_is_the_kernel_uptime() -> None:

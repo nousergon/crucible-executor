@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import partial
+from pathlib import Path
 from typing import Literal
 
 from krepis.trading_calendar import is_trading_day, session_close_et
@@ -46,6 +47,10 @@ RETRY_PAUSE = dt.timedelta(seconds=5)
 DEDUP_WINDOW_MIN = 24 * 60
 
 SOURCE = "crucible-executor/executor/v2_preopen_gateway.py"
+
+#: Which boot this box last held a boot activation in (see ``_record_boot_hold``).
+STATE_DIR = Path("/home/ec2-user/.local/state/crucible-v2/preopen-gateway")
+BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
 
 Outcome = Literal[
     "outside_window",
@@ -118,9 +123,10 @@ def _boot_grace(run: Runner) -> tuple[dt.timedelta | None, str]:
     """The effective ``OnBootSec``, and why it is not systemd's answer when it is not.
 
     systemd is slowest at boot, when a read can time out while the gateway is
-    still logging in. Then the timer's unit-file ``OnBootSec`` stands in: it
-    holds a page only while the uptime is under it, exactly as a readable grace
-    would. ``None`` (no grace at all) only when that file cannot be read either.
+    still logging in. Then the timer's unit-file ``OnBootSec`` stands in. It
+    holds a page only while the uptime is under it and, on the boot path, only
+    at the first activation of the boot (see ``check``). ``None`` (no grace at
+    all) only when that file cannot be read either.
     """
     try:
         return read_boot_grace(run), ""
@@ -131,6 +137,27 @@ def _boot_grace(run: Runner) -> tuple[dt.timedelta | None, str]:
     except (OSError, ValueError) as exc:
         return None, f"{reason}; no default either: {str(exc)[:80]}"
     return fallback, f"{reason}; used the {BOOT_TIMER} default of {fallback // dt.timedelta(minutes=1)} min"
+
+
+def record_boot_hold(state_dir: Path, boot_id_file: Path) -> bool:
+    """Record that a boot activation held this boot; ``True`` if none had before.
+
+    Any read or write failure answers ``False``, which never holds a page.
+    """
+    try:
+        boot = boot_id_file.read_text(encoding="ascii").strip()
+        marker = state_dir / "boot-hold"
+        if marker.is_file() and marker.read_text(encoding="ascii").strip() == boot:
+            return False
+        state_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(boot + "\n", encoding="ascii")
+    except OSError:
+        return False
+    return True
+
+
+def _record_boot_hold() -> bool:
+    return record_boot_hold(STATE_DIR, BOOT_ID_FILE)
 
 
 def alert_message(
@@ -188,6 +215,7 @@ def check(
     wait: Callable[[Probe], tuple[bool, float]] = wait_for_port,
     sleep: Callable[[float], None] = time.sleep,
     uptime: Callable[[], dt.timedelta] = boot_uptime,
+    boot_hold: Callable[[], bool] = _record_boot_hold,
 ) -> Result:
     """Check on a watchdog tick or once after a late boot."""
     start = now().astimezone(NEW_YORK)
@@ -222,7 +250,17 @@ def check(
         grace, unread = _boot_grace(run)
         remaining = None if grace is None else grace - uptime()
         if remaining is not None and dt.timedelta() < remaining and start + remaining < close:
-            return Result("booting", day)
+            # The timer runs one @boot instance for both triggers: at timer start
+            # (OnStartupSec) and at OnBootSec. Nothing in the run says which fired,
+            # and uptime cannot tell them apart when systemd cannot report the real
+            # OnBootSec, which a drop-in may have shortened below the unit file's.
+            # So the boot id marks the first hold of this boot. A readable grace
+            # always holds; a fallback grace holds only the first activation of
+            # the boot. A later one is the OnBootSec activation, the last chance,
+            # and probes now. Unknown (an unreadable marker) never holds a page.
+            first = boot_hold()
+            if not unread or first:
+                return Result("booting", day, detail=unread)
 
     is_open, waited = wait(probe)
     observed_at = now().astimezone(NEW_YORK)

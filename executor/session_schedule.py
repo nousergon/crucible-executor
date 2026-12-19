@@ -107,13 +107,15 @@ _TIMESPAN_UNITS = {
 
 
 def _timespan(text: str) -> dt.timedelta:
-    """A systemd time span such as ``10min`` or ``1h 30min``, for the units a timer's
-    boot grace uses. Anything else raises rather than guess a grace."""
-    parts = re.findall(r"(\d+)\s*([a-z]+)", text)
-    if not parts or re.sub(r"\d+\s*[a-z]+", "", text).strip():
+    """A systemd time span such as ``10min``, ``1h 30min`` or ``600``, for the units a
+    timer's boot grace uses. As in systemd, a number without a unit is seconds.
+    Anything else raises rather than guess a grace."""
+    parts = re.findall(r"(\d+)\s*([a-z]*)", text)
+    if not parts or re.sub(r"\d+\s*[a-z]*", "", text).strip():
         raise ValueError(f"cannot read time span {text!r}")
     total = dt.timedelta()
     for count, unit in parts:
+        unit = unit or "s"
         if unit not in _TIMESPAN_UNITS:
             raise ValueError(f"unknown time span unit {unit!r} in {text!r}")
         total += int(count) * _TIMESPAN_UNITS[unit]
