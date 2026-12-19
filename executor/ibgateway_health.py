@@ -58,11 +58,7 @@ UPGRADE_STEP = "install IBKR's current standalone IB Gateway build on the trader
 RETIRED_BUILD_ACTION = f"IB retired this gateway build: {UPGRADE_STEP}"
 HUMAN_ACTION_RETIRED_BUILD = f"HUMAN ACTION: {RETIRED_BUILD_ACTION}"
 
-#: The alert's dedup window. The publisher's dated key (date, severity, UTC
-#: day) is the only owner of "already delivered today": ``alerts.publish``
-#: writes its S3 marker only after a channel confirms delivery, so an
-#: undelivered alert is retried on the next connect and a delivered one is
-#: not repeated, in this process or any other.
+#: One receipt per retirement date and severity in a rolling 24-hour window.
 DEDUP_WINDOW_MIN = 24 * 60
 
 Alert = Callable[..., bool]
@@ -91,6 +87,7 @@ def _default_alert(
 
     return publish_ops_alert(
         message, severity=severity, source=source, dedup_key=dedup_key, dedup_window_min=dedup_window_min,
+        accept_prior_delivery=False,
     )
 
 
@@ -103,8 +100,8 @@ def report_ib_warning(
 ) -> bool:
     """Alert on IB warning 2172 when the desupport date is near.
 
-    True when delivery is confirmed, by this publish or by an earlier one
-    today under the same dated key (the publisher's dedup hit).
+    True when this publish confirms delivery. An earlier delivery under the
+    same condition key suppresses a repeat within the rolling window.
 
     Called by :func:`desupport_watch` after the connect returns, never from
     inside an ``errorEvent`` callback. It never raises.
@@ -145,7 +142,7 @@ def report_ib_warning(
             body,
             severity=severity,
             source="ibgateway_desupport",
-            dedup_key=f"ib-2172-{when.isoformat()}-{severity}-{today.isoformat()}",
+            dedup_key=f"ib-{IB_WARNING_DESUPPORT}-{when.isoformat()}-{severity}",
             dedup_window_min=DEDUP_WINDOW_MIN,
         )
     except Exception as exc:  # noqa: BLE001 -- an errorEvent handler must never raise

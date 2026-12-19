@@ -73,7 +73,7 @@ def test_45_days_out_warns(caplog):
     assert call["source"] == "ibgateway_desupport"
     assert "2026-12-15" in call["message"] and "45 day(s)" in call["message"]
     assert h.UPGRADE_STEP in call["message"]
-    assert call["dedup_key"] == "ib-2172-2026-12-15-warning-2026-10-31"
+    assert call["dedup_key"] == "ib-2172-2026-12-15-warning"
     assert call["dedup_window_min"] == 24 * 60
     assert any(r.levelname == "WARNING" and "2026-12-15" in r.getMessage() for r in caplog.records)
 
@@ -86,17 +86,16 @@ def test_14_days_out_asks_the_operator():
     assert f"You: {h.UPGRADE_STEP} before 2026-12-15." in call["message"]
 
 
-def test_the_dated_key_separates_day_and_severity():
-    """The publisher's dedup key is the one owner of "already delivered today"."""
+def test_retirement_key_is_stable_across_days_and_separates_severity():
     alerts = _Alerts()
     act_day = DESUPPORT - dt.timedelta(days=14)
     for today in (act_day - dt.timedelta(days=1), act_day, act_day, act_day + dt.timedelta(days=1)):
         assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts)
     assert [c["dedup_key"] for c in alerts.calls] == [
-        "ib-2172-2026-12-15-warning-2026-11-30",
-        "ib-2172-2026-12-15-error-2026-12-01",
-        "ib-2172-2026-12-15-error-2026-12-01",
-        "ib-2172-2026-12-15-error-2026-12-02",
+        "ib-2172-2026-12-15-warning",
+        "ib-2172-2026-12-15-error",
+        "ib-2172-2026-12-15-error",
+        "ib-2172-2026-12-15-error",
     ]
 
 
@@ -114,12 +113,12 @@ def test_a_failing_alert_never_raises_and_retries_next_time():
     assert h.report_ib_warning(2172, WARNING_2172, today=today, alert=alerts) is True
 
 
-def test_gateway_warning_retries_after_all_delivery_channels_fail(monkeypatch):
-    from nousergon_lib import alerts
+def test_gateway_warning_retries_failed_delivery_and_reports_receipt_hit_as_cooled(monkeypatch, caplog):
+    from krepis import alerts
 
     from executor import notifier
 
-    # The publisher's contract: the dated marker is written only after a
+    # The publisher's contract: the receipt is written only after a
     # channel confirms, and a later publish under that key is a dedup hit.
     sns_up = iter((False, True))
     markers: set[str] = set()
@@ -143,8 +142,10 @@ def test_gateway_warning_retries_after_all_delivery_channels_fail(monkeypatch):
     today = DESUPPORT - dt.timedelta(days=5)
     assert not h.report_ib_warning(2172, WARNING_2172, today=today)  # all channels failed
     assert h.report_ib_warning(2172, WARNING_2172, today=today)  # retried and delivered
-    assert h.report_ib_warning(2172, WARNING_2172, today=today)  # already delivered today
-    assert sent == ["ib-2172-2026-12-15-error-2026-12-10"]
+    with caplog.at_level("INFO", logger=notifier.__name__):
+        assert not h.report_ib_warning(2172, WARNING_2172, today=today)
+    assert "Ops alert cooled" in caplog.text
+    assert sent == ["ib-2172-2026-12-15-error"]
 
 
 def test_watch_publishes_only_after_the_block_and_detaches():

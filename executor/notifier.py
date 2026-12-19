@@ -375,28 +375,35 @@ def publish_ops_alert(
     source: str,
     dedup_key: str | None = None,
     dedup_window_min: int | None = None,
+    accept_prior_delivery: bool = True,
 ) -> bool:
-    """Publish both channels through krepis, which owns the shared receipt.
+    """Publish through krepis, which owns the shared delivery receipt.
 
-    A successful SNS or Telegram delivery records the dedup key. A repeat
-    can confirm that receipt without sending either channel again.
+    Actionable alerts can page on Telegram. Informational alerts go to SNS
+    and the alert intake. Callers can accept an earlier confirmed delivery
+    for the same key. A chat cooldown hold always returns False.
     """
     from krepis import alerts
 
     window: _DedupOptions = {} if dedup_window_min is None else {"dedup_window_min": dedup_window_min}
+    page = severity.lower() in alerts.SEVERITY_PHONE_PUSH
     result = alerts.publish(
         message=message,
         severity=severity,
         source=source,
         dedup_key=dedup_key,
         sns=True,
-        telegram=True,
-        destination=alerts.DESTINATION_OPERATOR_CHAT,
+        telegram=page,
+        destination=alerts.DESTINATION_OPERATOR_CHAT if page else None,
+        chat_cooldown="key" if page and dedup_key else "message",
         # Callers log or retry when neither channel confirms delivery.
         raise_on_total_failure=False,
         **window,
     )
-    delivered = result.sns.ok or result.telegram.ok or result.dedup_skipped
+    if result.chat_cooldown_held or (result.dedup_skipped and not accept_prior_delivery):
+        logger.info("Ops alert cooled (%s, key=%s)", source, dedup_key)
+        return False
+    delivered = result.any_ok
     if not delivered:
         logger.warning("Ops alert delivery unconfirmed (%s)", source)
     return delivered

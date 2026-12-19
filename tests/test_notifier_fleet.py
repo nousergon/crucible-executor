@@ -135,29 +135,35 @@ def test_publish_ops_alert_uses_the_krepis_dedup_window():
     assert publish.call_args.kwargs["dedup_window_min"] == 1440
 
 
-def test_telegram_only_success_writes_the_krepis_receipt_and_the_retry_dedups(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-):
+@pytest.fixture
+def ops_alert_transports(monkeypatch: pytest.MonkeyPatch):
     from krepis import alert_tiers, alerts
 
-    from executor.ibgateway_health import HUMAN_ACTION_RETIRED_BUILD
-    from executor.notifier import publish_ops_alert
-
     objects: dict[str, bytes] = {}
+    etags: dict[str, str] = {}
 
     class S3:
-        def get_object(self, *, Bucket: str, Key: str) -> dict[str, BytesIO]:
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, BytesIO | str]:
             if Key not in objects:
                 raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-            return {"Body": BytesIO(objects[Key])}
+            return {"Body": BytesIO(objects[Key]), "ETag": etags[Key]}
 
-        def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **conditions: str) -> None:
+        def put_object(
+            self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **conditions: str,
+        ) -> dict[str, str]:
+            if ("IfNoneMatch" in conditions and Key in objects) or (
+                "IfMatch" in conditions and etags.get(Key) != conditions["IfMatch"]
+            ):
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
             objects[Key] = Body
+            etags[Key] = str(int(etags.get(Key, "0")) + 1)
+            return {"ETag": etags[Key]}
 
     monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
     monkeypatch.setattr(alerts, "publish", _REAL_PUBLISH)
     monkeypatch.setattr("boto3.client", lambda service, **kwargs: S3())
-    monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: None)
+    monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: "paging-topic")
+    monkeypatch.setattr(alerts, "_muted_topic_arn", lambda _: "muted-topic")
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **kwargs: False)
     monkeypatch.setattr(
         alert_tiers, "resolve_tier",
@@ -165,17 +171,82 @@ def test_telegram_only_success_writes_the_krepis_receipt_and_the_retry_dedups(
     )
     telegram = MagicMock(return_value=alerts.ChannelResult(ok=True))
     monkeypatch.setattr(alerts, "_publish_telegram", telegram)
+    sns = MagicMock(return_value=alerts.ChannelResult(ok=True))
+    monkeypatch.setattr(alerts, "_publish_sns", sns)
+    return objects, telegram, sns
+
+
+def test_telegram_only_success_writes_the_krepis_receipt_and_the_retry_dedups(
+    ops_alert_transports, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+):
+    from krepis import alerts
+
+    from executor.ibgateway_health import HUMAN_ACTION_RETIRED_BUILD
+    from executor.notifier import publish_ops_alert
+
+    objects, telegram, _ = ops_alert_transports
+    monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: None)
 
     opts = {"severity": "error", "source": "test", "dedup_key": "ib-2172-2026-12-17"}
     message = f"Gateway build retired\n{HUMAN_ACTION_RETIRED_BUILD}"
     assert publish_ops_alert(message, **opts, dedup_window_min=1440)
     receipts = [
-        json.loads(body) for key, body in objects.items() if key.startswith(alerts.DEDUP_MARKER_PREFIX)
+        json.loads(body)
+        for key, body in objects.items()
+        if key == alerts._dedup_marker_key(opts["dedup_key"])
     ]
     assert [receipt["dedup_key"] for receipt in receipts] == [opts["dedup_key"]]
     assert publish_ops_alert(message, **opts, dedup_window_min=1440)
     telegram.assert_called_once()
     assert "unconfirmed" not in caplog.text
+
+
+def test_repeat_page_is_cooled_even_if_muted_sns_succeeds(
+    ops_alert_transports, caplog: pytest.LogCaptureFixture,
+):
+    from executor.notifier import publish_ops_alert
+
+    _, telegram, sns = ops_alert_transports
+    # Expire the general publish receipt immediately to exercise the separate 24h chat hold.
+    opts = {
+        "severity": "error", "source": "ibgateway_desupport",
+        "dedup_key": "ib-2172-retirement", "dedup_window_min": 0,
+    }
+    with caplog.at_level(logging.INFO, logger="executor.notifier"):
+        assert publish_ops_alert("IB Gateway retires in 2 days", **opts)
+        assert not publish_ops_alert("IB Gateway retires tomorrow", **opts)
+
+    telegram.assert_called_once()
+    assert sns.call_args.args[0] == "muted-topic"
+    assert "Ops alert cooled" in caplog.text
+
+
+def test_distinct_condition_keys_page_even_with_digit_folded_messages(ops_alert_transports):
+    from krepis import alerts
+
+    from executor.notifier import publish_ops_alert
+
+    _, telegram, _ = ops_alert_transports
+    for day in ("2026-12-15", "2026-12-16"):
+        assert publish_ops_alert(
+            f"IB Gateway unavailable on {day}", severity="error", source="v2_preopen_gateway",
+            dedup_key=f"preopen-gateway-port-closed-{day}", dedup_window_min=1440,
+        )
+
+    assert [call.kwargs["destination"] for call in telegram.call_args_list] == [
+        alerts.DESTINATION_OPERATOR_CHAT, alerts.DESTINATION_OPERATOR_CHAT,
+    ]
+
+
+@pytest.mark.parametrize("severity", ["WARN", "warning"])
+def test_informational_warning_reaches_sns_without_paging(ops_alert_transports, severity):
+    from executor.notifier import publish_ops_alert
+
+    _, telegram, sns = ops_alert_transports
+    assert publish_ops_alert("Optimizer moved weights", severity=severity, source="optimizer_shadow", dedup_key="move")
+
+    sns.assert_called_once()
+    telegram.assert_not_called()
 
 
 def _rate_limited_fd():
