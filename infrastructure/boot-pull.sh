@@ -934,6 +934,32 @@ sync_systemd_units_from() {
         done
     done
 
+    # Install repository-owned drop-ins, following shared source symlinks.
+    # Reserve only this basename so local operator overrides remain untouched.
+    local drop_in relative
+    for drop_in in "$SYSTEMD_SRC"/*.service.d/50-repo-managed.conf; do
+        [ -f "$drop_in" ] || continue
+        relative=${drop_in#"$SYSTEMD_SRC"/}
+        if _sync_is_excluded "${relative%.d/*}"; then
+            continue
+        fi
+        target="/etc/systemd/system/$relative"
+        if ! cmp -s "$drop_in" "$target"; then
+            sudo install -D -m 0644 "$drop_in" "$target" || return 1
+            CHANGED=true
+        fi
+    done
+    for prefix in "${ORPHAN_GLOB_PREFIXES[@]}"; do
+        for drop_in in /etc/systemd/system/"$prefix"*.service.d/50-repo-managed.conf; do
+            [ -f "$drop_in" ] || continue
+            relative=${drop_in#/etc/systemd/system/}
+            if [ ! -f "$SYSTEMD_SRC/$relative" ]; then
+                sudo rm -f "$drop_in" || return 1
+                CHANGED=true
+            fi
+        done
+    done
+
     if $CHANGED; then
         sudo systemctl daemon-reload
         log "OK   systemd: daemon-reload"

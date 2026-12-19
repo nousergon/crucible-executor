@@ -1,0 +1,33 @@
+# The ops registry publisher gathers registry.d descriptors from this repository.
+component_id: alpha-engine-trader-warmup
+owning_repo: crucible-executor
+substrate: ec2-always-on
+substrate_reason: Runs on the executor box before the trading session.
+origin: systemd:alpha-engine-trader-warmup.timer
+parent_component: alpha-engine-trader-session
+parent_component_reason: The warm-up exercises the trader session's provisioning and pinned build.
+owner: brian
+lifecycle: in-service
+authority_tier: observe-only
+authority_tier_reason: Builds the pinned environment and imports the session without connecting to the broker.
+cadence: weekday_sf
+cadence_source: alpha-engine-trader-warmup.timer schedules the start. Box log shipping checks the completion marker from the New York time set in infrastructure/trader-warmup-deadline on trading days.
+signals:
+  execution: {status: emitted, reason: systemd records the invocation and the box shipper copies its journal.}
+  cost: {status: "n/a", reason: The warm-up uses the already running executor box.}
+  resource: {status: unknown, reason: Resource use is not attributed separately from the executor box.}
+  data: {status: "n/a", reason: The pinned import check has no trading data output.}
+  outcome: {status: emitted, reason: The independent log shipper reports completion or its absence after the deadline.}
+log_location: s3://alpha-engine-research/ops/box-logs/trading/trader-warmup.latest.json
+log_location_reason: The shipper writes the observation through its existing box-logs prefix.
+alert_channel: telegram
+alert_channel_reason: OnFailure uses the trader's ops notifier. Missing completion surfaces in the console.
+severity_source: emitted-envelope
+severity_source_reason: The shipper reports error when no completion was observed and records its own timestamp.
+console_surface: descriptor:metrics/emitted-envelope
+console_surface_reason: The envelope reports a skipped or uninstalled warm-up and exposes stale observations.
+retention: unknown
+retention_reason: The observation is overwritten in place, with daily per-unit journals stored separately.
+metrics:
+  - driver: emitted-envelope
+    key: s3://alpha-engine-research/ops/box-logs/trading/trader-warmup.latest.json

@@ -1,0 +1,12 @@
+[Unit]
+Description=v2 trader pre-open pinned build and import check (alpha-engine-config-I15808)
+After=network-online.target
+Wants=network-online.target
+OnFailure=alpha-engine-trader-failed@%n.service
+
+[Service]
+Type=oneshot
+Environment=TRADER_SESSION_MODE=warmup
+# The shared launcher bounds provisioning and the import check together.
+StandardOutput=journal
+StandardError=journal
