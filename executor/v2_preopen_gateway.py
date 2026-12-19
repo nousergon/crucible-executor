@@ -22,9 +22,11 @@ from krepis.trading_calendar import is_trading_day, session_close_et
 from executor.ibgateway_health import GENERIC_GATEWAY_ACTION, gateway_human_action
 from executor.ibkr import gateway_port_listening
 from executor.session_schedule import (
+    BOOT_TIMER,
     NEW_YORK,
     SystemdReadError,
     boot_uptime,
+    default_boot_grace,
     read_boot_grace,
     read_schedule,
     run_systemd,
@@ -113,20 +115,32 @@ def decide(
 
 
 def _boot_grace(run: Runner) -> tuple[dt.timedelta | None, str]:
-    """The effective ``OnBootSec``, or ``None`` and why systemd could not say."""
+    """The effective ``OnBootSec``, and why it is not systemd's answer when it is not.
+
+    systemd is slowest at boot, when a read can time out while the gateway is
+    still logging in. Then the timer's unit-file ``OnBootSec`` stands in: it
+    holds a page only while the uptime is under it, exactly as a readable grace
+    would. ``None`` (no grace at all) only when that file cannot be read either.
+    """
     try:
         return read_boot_grace(run), ""
     except SystemdReadError as exc:
-        return None, f"boot grace unreadable: {exc}"[:200]
+        reason = f"boot grace unreadable: {str(exc)[:160]}"
+    try:
+        fallback = default_boot_grace()
+    except (OSError, ValueError) as exc:
+        return None, f"{reason}; no default either: {str(exc)[:80]}"
+    return fallback, f"{reason}; used the {BOOT_TIMER} default of {fallback // dt.timedelta(minutes=1)} min"
 
 
 def alert_message(
     day: str, *, at: str, waited_s: float, gateway_unit: str, since_boot: dt.timedelta | None,
-    opening: dt.datetime,
+    opening: dt.datetime, note: str = "",
 ) -> str:
     """``since_boot`` is set for the boot activation. Its timer also fires when it is
     started on a box that booted hours ago, so the text states the measured uptime
-    rather than calling every activation a late boot."""
+    rather than calling every activation a late boot. ``note`` says what the
+    check could not read, so the page does not read as a fully informed one."""
     if since_boot is None:
         timing = "before the open"
         impact = f"The {opening.astimezone(NEW_YORK):%H:%M} v2 trader session will fail if this port stays closed."
@@ -138,6 +152,7 @@ def alert_message(
         f"*IB Gateway API port closed {timing} — {day}*\n"
         f"{HOST}:{PAPER_PORT} accepted no connection for {waited_s:.0f} s at {at} ET; "
         f"{GATEWAY_UNIT} is {gateway_unit}. {impact}\n"
+        + (f"Note: {note}.\n" if note else "")
         + action
     )
 
@@ -184,6 +199,11 @@ def check(
     if start >= close:
         return Result("outside_window", day)
 
+    # An unreadable schedule raises to guard_entrypoint, so flow-doctor pages it,
+    # unlike an unreadable boot grace. Without the schedule the check cannot
+    # tell whether it is inside its window: paging the gateway port from here
+    # would page on every off-window tick and boot, and staying silent would
+    # hide the broken read. The grace has a fallback; the schedule has none.
     schedule = read_schedule(local_day, run)
     if schedule.session_open.astimezone(NEW_YORK).date() != local_day:
         return Result("outside_window", day)
@@ -222,7 +242,7 @@ def check(
         gateway = "unknown"
     text = alert_message(
         day, at=f"{observed_at:%H:%M}", waited_s=waited, gateway_unit=gateway,
-        since_boot=since_boot if boot_catchup else None, opening=schedule.session_open,
+        since_boot=since_boot if boot_catchup else None, opening=schedule.session_open, note=unread,
     )
     key = f"preopen-gateway-port-closed-{day}"
     delivered, detail = _send(alert, text, key)

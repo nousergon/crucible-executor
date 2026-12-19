@@ -16,7 +16,16 @@ import pytest
 
 from executor import ibgateway_health, notifier
 from executor import v2_preopen_gateway as g
-from executor.session_schedule import NEW_YORK, Schedule, boot_uptime, read_boot_grace, read_schedule, run_systemd
+from executor.session_schedule import (
+    BOOT_TIMER_FILE,
+    NEW_YORK,
+    Schedule,
+    boot_uptime,
+    default_boot_grace,
+    read_boot_grace,
+    read_schedule,
+    run_systemd,
+)
 
 DAY = dt.date(2026, 12, 17)
 
@@ -280,27 +289,95 @@ def test_boot_activations_get_one_check_before_the_close(
     probe.assert_called_once()
 
 
+def _slow_systemd(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """systemd at boot: too slow to answer the boot-grace read inside run_systemd's timeout."""
+    if argv[0] == "systemctl" and "--property=TimersMonotonic" in argv:
+        raise subprocess.TimeoutExpired(list(argv), 3)
+    return _box(argv)
+
+
+def test_the_default_boot_grace_is_the_timer_unit_files_on_boot_sec() -> None:
+    """One home: the fallback is the OnBootSec of the timer file boot-pull installs."""
+    timer = configparser.ConfigParser()
+    timer.read(BOOT_TIMER_FILE)
+    assert timer["Timer"]["OnBootSec"] == "10min"
+    assert default_boot_grace() == GRACE
+
+
+def _timer_file(tmp_path: Path, on_boot: str) -> Path:
+    path = tmp_path / "boot.timer"
+    path.write_text(f"[Timer]\n# OnBootSec=1us in a comment is not a declaration\nOnBootSec={on_boot}\n")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("text", "span"),
+    [("10min", _up(10)), ("1h 30min", _up(90)), ("90s", dt.timedelta(seconds=90)), ("2 minutes", _up(2))],
+)
+def test_time_spans_read_like_systemd(tmp_path: Path, text: str, span: dt.timedelta) -> None:
+    assert default_boot_grace(_timer_file(tmp_path, text)) == span
+    if shutil.which("systemd-analyze"):
+        declared = run_systemd(["systemd-analyze", "timespan", text])
+        assert span == dt.timedelta(microseconds=int(declared.stdout.split("us:")[1].split()[0]))
+
+
+@pytest.mark.parametrize("text", ["", "10", "10 fortnights", "10min junk!", "infinity"])
+def test_an_unreadable_time_span_raises_rather_than_guess(tmp_path: Path, text: str) -> None:
+    with pytest.raises(ValueError):
+        default_boot_grace(_timer_file(tmp_path, text))
+
+
 @pytest.mark.parametrize("boot_catchup", [False, True])
-def test_an_unreadable_boot_grace_never_holds_a_closed_port_page(
+def test_slow_systemd_at_boot_defers_to_the_unit_files_grace(
     boot_catchup: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """systemd cannot say how long the gateway gets to start: unknown is not booting."""
+    """A boot-time systemd timeout is not a closed port: 1 min after boot the gateway is still logging in."""
     monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
+    send = Mock(return_value=True)
+    probe = Mock(return_value=(False, 60.0))
+    now = _at(42) if boot_catchup else _at(20)
+    result = g.check(
+        boot_catchup=boot_catchup, now=lambda: now, wait=probe, alert=send, run=_slow_systemd,
+        uptime=lambda: _up(1),
+    )
+    assert result.outcome == "booting"
+    send.assert_not_called()
+    # The boot activation defers before probing; the OnBootSec activation re-checks.
+    assert probe.call_count == (0 if boot_catchup else 1)
 
-    def no_systemd(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if argv[0] == "systemctl" and "--property=TimersMonotonic" in argv:
-            raise subprocess.TimeoutExpired(list(argv), 3)
-        return _box(argv)
 
+@pytest.mark.parametrize("boot_catchup", [False, True])
+def test_a_closed_port_past_the_default_grace_pages_with_the_reason(
+    boot_catchup: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fallback holds nothing past its grace, and the page says the grace was not systemd's."""
+    monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
     send = Mock(return_value=True)
     now = _at(42) if boot_catchup else _at(20)
     result = g.check(
-        boot_catchup=boot_catchup, now=lambda: now, wait=lambda _: (False, 60.0), run=no_systemd, alert=send,
-        uptime=lambda: _up(1),
+        boot_catchup=boot_catchup, now=lambda: now, wait=lambda _: (False, 60.0), run=_slow_systemd, alert=send,
+        uptime=lambda: _up(11),
     )
     assert result.outcome == "alerted"
-    assert result.detail.startswith("boot grace unreadable: systemctl show")
     send.assert_called_once()
+    message, key = send.call_args.args
+    assert key == f"preopen-gateway-port-closed-{DAY}"
+    assert "boot grace unreadable: systemctl show" in message
+    assert "default of 10 min" in message
+    assert result.detail.startswith("boot grace unreadable: systemctl show")
+
+
+def test_no_grace_at_all_never_holds_a_closed_port_page(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Neither systemd nor the unit file can say: unknown is not booting."""
+    monkeypatch.setattr(g, "read_boot_grace", read_boot_grace)
+    monkeypatch.setattr(g, "default_boot_grace", lambda: default_boot_grace(tmp_path / "missing.timer"))
+    send = Mock(return_value=True)
+    result = g.check(
+        now=lambda: _at(20), wait=lambda _: (False, 60.0), run=_slow_systemd, alert=send, uptime=lambda: _up(1),
+    )
+    assert result.outcome == "alerted"
+    message, _ = send.call_args.args
+    assert "boot grace unreadable" in message and "no default either" in message
 
 
 def test_the_boot_clock_is_the_kernel_uptime() -> None:

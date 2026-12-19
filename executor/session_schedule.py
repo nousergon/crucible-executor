@@ -7,12 +7,15 @@ import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 NEW_YORK = ZoneInfo("America/New_York")
 SESSION_TIMER = "alpha-engine-trader-session.timer"
 WATCHDOG_TIMER = "alpha-engine-v2-session-watchdog.timer"
 BOOT_TIMER = "alpha-engine-v2-preopen-gateway.timer"
+#: The unit file boot-pull installs for ``BOOT_TIMER``: the one home of its ``OnBootSec``.
+BOOT_TIMER_FILE = Path(__file__).resolve().parents[1] / "infrastructure" / "systemd" / BOOT_TIMER
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
@@ -92,6 +95,41 @@ def read_boot_grace(run: Runner = run_systemd) -> dt.timedelta:
     if micros is None:
         raise SystemdReadError(f"cannot determine the OnBootSec duration of {BOOT_TIMER}")
     return dt.timedelta(microseconds=int(micros[1]))
+
+
+_TIMESPAN_UNITS = {
+    **dict.fromkeys(("us", "usec"), dt.timedelta(microseconds=1)),
+    **dict.fromkeys(("ms", "msec"), dt.timedelta(milliseconds=1)),
+    **dict.fromkeys(("s", "sec", "second", "seconds"), dt.timedelta(seconds=1)),
+    **dict.fromkeys(("m", "min", "minute", "minutes"), dt.timedelta(minutes=1)),
+    **dict.fromkeys(("h", "hr", "hour", "hours"), dt.timedelta(hours=1)),
+}
+
+
+def _timespan(text: str) -> dt.timedelta:
+    """A systemd time span such as ``10min`` or ``1h 30min``, for the units a timer's
+    boot grace uses. Anything else raises rather than guess a grace."""
+    parts = re.findall(r"(\d+)\s*([a-z]+)", text)
+    if not parts or re.sub(r"\d+\s*[a-z]+", "", text).strip():
+        raise ValueError(f"cannot read time span {text!r}")
+    total = dt.timedelta()
+    for count, unit in parts:
+        if unit not in _TIMESPAN_UNITS:
+            raise ValueError(f"unknown time span unit {unit!r} in {text!r}")
+        total += int(count) * _TIMESPAN_UNITS[unit]
+    return total
+
+
+def default_boot_grace(unit_file: Path = BOOT_TIMER_FILE) -> dt.timedelta:
+    """The ``OnBootSec`` that ``BOOT_TIMER``'s unit file declares, read without systemd.
+
+    The fallback when systemd is too slow to answer ``read_boot_grace`` at boot.
+    It ignores drop-in overrides, which only systemd can merge.
+    """
+    values = re.findall(r"^OnBootSec=(.+)$", unit_file.read_text(encoding="utf-8"), re.M)
+    if len(values) != 1:
+        raise ValueError(f"{unit_file.name} must declare one OnBootSec")
+    return _timespan(values[0].strip())
 
 
 def boot_uptime() -> dt.timedelta:
