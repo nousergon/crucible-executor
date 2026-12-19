@@ -1,0 +1,18 @@
+[Unit]
+Description=Check IB Gateway API port (%i) (alpha-engine-config-I15808)
+
+[Service]
+Type=oneshot
+User=ec2-user
+WorkingDirectory=/home/ec2-user/alpha-engine
+ExecStart=/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_preopen_gateway %i
+# Budget: up to 60 s waiting for the port, then a publish and, on the tick at
+# the open or after a late boot, one retry 5 s later.
+TimeoutStartSec=3min
+StandardOutput=journal
+StandardError=journal
+Environment=PYTHONPATH=/home/ec2-user/alpha-engine
+Environment=AWS_REGION=us-east-1
+Environment=ALPHA_ENGINE_JSON_LOGS=1
+Environment=FLOW_DOCTOR_ENABLED=1
+Environment=ALPHA_ENGINE_DEPLOYED=1

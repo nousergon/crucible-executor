@@ -658,7 +658,8 @@ def test_the_watchdog_is_an_ec2_user_oneshot_on_its_own_timer() -> None:
     unit = _unit(SYSTEMD / f"{WATCHDOG}.service")
     service = unit["Service"]
     assert service["Type"] == "oneshot" and service["User"] == "ec2-user"
-    assert service["ExecStart"] == f"{EXECUTOR_PYTHON} -m executor.v2_session_watchdog"
+    text = (SYSTEMD / f"{WATCHDOG}.service").read_text()
+    assert f"ExecStart={EXECUTOR_PYTHON} -m executor.v2_session_watchdog" in text.splitlines()
     assert "EnvironmentFile" not in service and "ExecStartPre" not in service
     assert unit["Unit"]["OnFailure"] == f"{FAILURE_NOTIFIER}%n.service"
     timer = _unit(SYSTEMD / f"{WATCHDOG}.timer")["Timer"]
@@ -670,9 +671,7 @@ def test_the_watchdog_is_an_ec2_user_oneshot_on_its_own_timer() -> None:
 
 def test_the_watchdog_fires_every_five_minutes_in_market_hours_and_at_the_hard_stop() -> None:
     from executor import v2_session_watchdog as w
-
-    calendars = _calendars(WATCHDOG)
-    assert calendars == [
+    assert _calendars(WATCHDOG) == [
         "Mon..Fri *-*-* 09..15:00/5:00 America/New_York",
         "Mon..Fri *-*-* 16:05:00 America/New_York",
     ]
@@ -716,6 +715,23 @@ def test_the_release_alerts_ride_the_watchdog_tick_and_never_stop_it() -> None:
     # It catches the 15:55 expiry releases in the watchdog's 16:05 pass.
     assert r.WINDOW_CLOSE >= w.HARD_STOP_UNTIL
     assert r.STATE_DIR.parent == w.STATE_DIR.parent and r.STATE_DIR != w.STATE_DIR
+
+
+def test_watchdog_timer_starts_an_independent_preopen_gateway_service() -> None:
+    name = "alpha-engine-v2-preopen-gateway"
+    watchdog = _unit(SYSTEMD / f"{WATCHDOG}.service")
+    unit = _unit(SYSTEMD / f"{name}@.service")
+    boot = _unit(SYSTEMD / f"{name}.timer")
+    assert boot["Timer"]["Unit"] == f"{name}@boot.service"
+    assert "OnStartupSec" in boot["Timer"] and "OnBootSec" in boot["Timer"]
+    assert boot["Install"]["WantedBy"] == "timers.target"
+    assert _unit(SYSTEMD / f"{WATCHDOG}.timer")["Timer"]["Unit"] == f"{WATCHDOG}.service"
+    assert f"{name}@tick.service" in watchdog["Unit"]["Wants"].split()
+    assert f"{name}@tick.service" not in watchdog["Unit"].get("Requires", "").split()
+    for directive in ("After", "Requires", "Requisite", "BindsTo"):
+        assert f"{WATCHDOG}.service" not in unit["Unit"].get(directive, "").split()
+    assert unit["Service"]["Type"] == "oneshot"
+    assert unit["Service"]["ExecStart"] == f"{EXECUTOR_PYTHON} -m executor.v2_preopen_gateway %i"
 
 
 def test_the_watchdog_attributes_its_sends_to_its_registry_row() -> None:

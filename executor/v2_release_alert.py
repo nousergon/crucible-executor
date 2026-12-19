@@ -32,7 +32,7 @@ sends nothing (a repeat is the failure this file exists to prevent) and exits
 non-zero.
 
 **Quiet otherwise.** Nothing on a day that is not an NYSE session, outside
-:data:`WINDOW_OPEN` to :data:`WINDOW_CLOSE`, or when the watch is absent, is
+the session open to :data:`WINDOW_CLOSE`, or when the watch is absent, is
 for another session date, or released nothing.
 """
 
@@ -47,20 +47,16 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
-from zoneinfo import ZoneInfo
 
 from krepis.telegram import INFORMATIONAL, brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day
 
+from executor.session_schedule import NEW_YORK, session_open
 from executor.v2_market_alert import CONSOLE_URL, ENTRY_WATCH_PREFIX
 from executor.v2_trade_alert import TRADER_ENV, Doc, Store, open_store, read_env_file
 
 logger = logging.getLogger(__name__)
 
-NEW_YORK = ZoneInfo("America/New_York")
-
-#: The session starts at 09:30; its first release can be the same minute.
-WINDOW_OPEN = dt.time(9, 30)
 #: The watchdog's last pass is 16:05 (its ``HARD_STOP_UNTIL``): it catches the
 #: 15:55 expiry releases.
 WINDOW_CLOSE = dt.time(16, 9)
@@ -283,7 +279,11 @@ class Outcome:
 
 def in_window(now: dt.datetime) -> bool:
     local = now.astimezone(NEW_YORK)
-    return is_trading_day(local.date()) and WINDOW_OPEN <= local.time() <= WINDOW_CLOSE
+    return (
+        local.time() <= WINDOW_CLOSE
+        and is_trading_day(local.date())
+        and local >= session_open(local.date())
+    )
 
 
 def tick(
