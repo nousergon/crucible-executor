@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime
+from typing import TypedDict
 
 import pytz
 from nousergon_lib.flow_doctor_fleet import trade_alert_dedup_key
@@ -363,12 +364,8 @@ def send_trading_notice(message: str, *, auto_fix: str) -> bool:
     return False
 
 
-def _normalize_flow_doctor_severity(severity: str) -> str:
-    """Map alerts.publish severity strings to flow-doctor notify_on tiers."""
-    normalized = severity.lower()
-    if normalized == "warn":
-        return "warning"
-    return normalized
+class _DedupOptions(TypedDict, total=False):
+    dedup_window_min: int
 
 
 def publish_ops_alert(
@@ -377,39 +374,36 @@ def publish_ops_alert(
     severity: str,
     source: str,
     dedup_key: str | None = None,
-) -> None:
-    """Dual-channel ops alert: SNS via alerts.publish + Telegram via flow-doctor.
+    dedup_window_min: int | None = None,
+    accept_prior_delivery: bool = True,
+) -> bool:
+    """Publish through krepis, which owns the shared delivery receipt.
 
-    Migration arc: config#1740 T3 — retire raw ``telegram=True`` fan-out to
-    General; executor flow-doctor.yaml routes by severity to forum topics.
+    Actionable alerts can page on Telegram. Informational alerts go to SNS
+    and the alert intake. Callers can accept an earlier confirmed delivery
+    for the same key. A chat cooldown hold always returns False.
     """
-    from nousergon_lib import alerts as _alerts
+    from krepis import alerts
 
-    _alerts.publish(
+    window: _DedupOptions = {} if dedup_window_min is None else {"dedup_window_min": dedup_window_min}
+    page = severity.lower() in alerts.SEVERITY_PHONE_PUSH
+    result = alerts.publish(
         message=message,
         severity=severity,
         source=source,
-        sns=True,
-        telegram=False,
         dedup_key=dedup_key,
+        sns=True,
+        telegram=page,
+        destination=alerts.DESTINATION_OPERATOR_CHAT if page else None,
+        chat_cooldown="key" if page and dedup_key else "message",
+        # Callers log or retry when neither channel confirms delivery.
+        raise_on_total_failure=False,
+        **window,
     )
-    fd = get_flow_doctor()
-    if fd is None:
-        return
-    try:
-        subject = message.split("\n", 1)[0].replace("*", "").strip()
-        if not subject:
-            subject = f"Executor alert [{severity.upper()}]"
-        fd.notify_event(
-            subject,
-            body=message,
-            severity=_normalize_flow_doctor_severity(severity),
-            dedup_key=dedup_key or subject,
-            context={"source": source},
-        )
-    except Exception as exc:
-        logger.warning(
-            "flow-doctor notify_event failed for ops alert (%s): %s — SNS already sent",
-            source,
-            exc,
-        )
+    if result.chat_cooldown_held or (result.dedup_skipped and not accept_prior_delivery):
+        logger.info("Ops alert cooled (%s, key=%s)", source, dedup_key)
+        return False
+    delivered = result.any_ok
+    if not delivered:
+        logger.warning("Ops alert delivery unconfirmed (%s)", source)
+    return delivered

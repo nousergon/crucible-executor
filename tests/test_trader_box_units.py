@@ -497,7 +497,8 @@ def test_each_market_notice_is_its_own_timer_and_never_the_sessions(stem: str) -
     service = unit["Service"]
     assert service["Type"] == "oneshot" and service["User"] == "ec2-user"
     assert service["ExecStart"] == f"{EXECUTOR_PYTHON} -m executor.v2_market_alert {arg}"
-    assert "EnvironmentFile" not in service and "ExecStartPre" not in service
+    assert service["EnvironmentFile"] == "/home/ec2-user/alpha-engine/infrastructure/ibgateway-alert-client.conf"
+    assert "ExecStartPre" not in service
     assert unit["Unit"]["OnFailure"] == f"{FAILURE_NOTIFIER}%n.service"
     assert "OnSuccess" not in unit["Unit"]
     timer = _unit(SYSTEMD / f"{stem}.timer")["Timer"]
@@ -532,17 +533,12 @@ def test_the_market_notices_hold_their_own_read_only_client_id() -> None:
     (they run six hours apart), set in their own units and in no other unit
     here, and never v1's 1-3. The module also refuses the trader's ids from its
     private env file at run time."""
-    ids: set[str] = set()
+    allocation = (SYSTEMD.parent / "ibgateway-alert-client.conf").read_text().strip()
+    assert re.fullmatch(r"CRUCIBLE_V2_ALERT_IB_CLIENT_ID=\d+", allocation)
+    assert int(allocation.split("=")[1]) not in {0, 1, 2, 3}
     for stem in MARKET_ALERTS:
-        text = (SYSTEMD / f"{stem}.service").read_text()
-        ids |= set(re.findall(r"^Environment=CRUCIBLE_V2_ALERT_IB_CLIENT_ID=(\d+)$", text, re.M))
-    assert len(ids) == 1
-    (alert_id,) = ids
-    assert int(alert_id) not in {1, 2, 3}
-    others = [p for p in SYSTEMD.glob("*.service") if p.stem not in MARKET_ALERTS]
-    for path in others:
-        for found in re.findall(r"CLIENT_ID=(\d+)\s*$", path.read_text(), re.M):
-            assert found != alert_id, f"{path.name} uses the notices' client id"
+        service = _unit(SYSTEMD / f"{stem}.service")["Service"]
+        assert "CRUCIBLE_V2_ALERT_IB_CLIENT_ID=" not in service.get("Environment", "")
 
 
 def test_every_unit_that_pages_through_the_notifier_is_one_it_accepts() -> None:

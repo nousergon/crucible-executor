@@ -20,7 +20,7 @@ WorkingDirectory=/home/ec2-user/alpha-engine
 # trader's (its env file's session and master ids, which the module refuses
 # at run time) and not the pre-open plan's. The open and close notices share
 # it: they run six hours apart and each ends within its TimeoutStartSec.
-Environment=CRUCIBLE_V2_ALERT_IB_CLIENT_ID=44
+EnvironmentFile=/home/ec2-user/alpha-engine/infrastructure/ibgateway-alert-client.conf
 ExecStart=/home/ec2-user/alpha-engine/.venv/bin/python -m executor.v2_market_alert open
 TimeoutStartSec=2min
 StandardOutput=journal

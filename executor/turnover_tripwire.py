@@ -45,6 +45,7 @@ import json
 import logging
 import math
 import re
+from typing import Any
 
 import boto3
 
@@ -90,7 +91,7 @@ def check_turnover_tripwire(
     optimizer_cfg: dict,
     signals_bucket: str,
     run_date: str,
-    s3_client=None,
+    s3_client: Any = None,  # pyright: ignore[reportExplicitAny] -- untyped boto3 client or test stub
 ) -> dict:
     """Run both bands and alert on breach. Returns the block persisted into
     the shadow artifact. Never raises (see module docstring posture)."""
@@ -226,7 +227,8 @@ def check_turnover_tripwire(
 
 
 def _read_prior_turnovers(
-    bucket: str, run_date: str, n: int, s3_client=None,
+    bucket: str, run_date: str, n: int,
+    s3_client: Any = None,  # pyright: ignore[reportExplicitAny] -- untyped boto3 client or test stub
 ) -> list[dict]:
     """Executed ``turnover_one_way`` from the most recent ``n`` dated shadow
     artifacts strictly before ``run_date``. Artifacts that are missing the
@@ -293,7 +295,7 @@ def _driver_row(date: str, diagnostics: dict) -> dict:
     artifact is fetched either way) and turns the alert from a question into an
     answer.
     """
-    def _f(key):
+    def _f(key: str) -> float | None:
         v = diagnostics.get(key)
         try:
             fv = float(v)
@@ -410,12 +412,14 @@ def _publish(out: dict, *, severity: str, dedup_key: str, message: str) -> None:
     try:
         from executor.notifier import publish_ops_alert
 
-        publish_ops_alert(
+        delivered = publish_ops_alert(
             message=message,
             severity=severity,
             source="alpha-engine/executor/turnover_tripwire.py",
             dedup_key=dedup_key,
         )
+        if not delivered:
+            out["publish_error"] = "no channel confirmed delivery"
     except Exception as e:  # noqa: BLE001 — secondary observability
         logger.warning("turnover tripwire alert publish failed (non-fatal): %s", e)
         out["publish_error"] = repr(e)

@@ -68,6 +68,7 @@ from zoneinfo import ZoneInfo
 from krepis.telegram import INFORMATIONAL, brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day
 
+from executor.ibgateway_health import RETIRED_BUILD_ACTION, desupport_watch, retired_build_in_ibc_log
 from executor.notifier import send_trading_notice
 from executor.v2_trade_alert import (
     ENTRY_WATCH_PREFIX,
@@ -357,34 +358,37 @@ def read_broker(env: Mapping[str, str], client_id: int, *, want_orders: bool) ->
     try:
         ib_insync = importlib.import_module("ib_insync")
         ib = ib_insync.IB()
-        # readonly=True: the session can read but never place or cancel an order.
-        ib.connect(host, port, clientId=client_id, timeout=15, readonly=True)
     except Exception as exc:  # noqa: BLE001 -- reported as a failed line, never raised
         return Broker(error=f"{type(exc).__name__}: {str(exc)[:120]}")
-    try:
-        accounts = [str(a) for a in cast(list[object], ib.managedAccounts() or [])]
-        if not accounts:
-            kind = "unknown"
-        elif all(a.startswith("DU") for a in accounts):
-            kind = "paper"
-        else:
-            kind = "live"
-        if not want_orders:
-            return Broker(account_kind=kind)
-        ib.reqAllOpenOrders()
-        working = tuple(_broker_order(t) for t in cast(list[object], ib.openTrades()))
-        # Finished orders the API sent this gateway session (the gateway restarts
-        # every trading day with the box). A completed order's fill is on the
-        # order itself (``filledQuantity``), not on its status.
-        done = tuple(
-            _broker_order(t, filled=_quantity(getattr(getattr(t, "order", None), "filledQuantity", 0)))
-            for t in cast(list[object], ib.reqCompletedOrders(True))
-        )
-        return Broker(account_kind=kind, open_orders=working, done=done)
-    except Exception as exc:  # noqa: BLE001 -- reported as a failed line, never raised
-        return Broker(error=f"{type(exc).__name__}: {str(exc)[:120]}")
-    finally:
-        ib.disconnect()
+    # alpha-engine-config-I16299: IB warning 2172 (build desupport date) arrives
+    # on the handshake; this daily session is where the box hears it.
+    with desupport_watch(ib):
+        try:
+            # readonly=True: the session can read but never place or cancel an order.
+            ib.connect(host, port, clientId=client_id, timeout=15, readonly=True)
+            accounts = [str(a) for a in cast(list[object], ib.managedAccounts() or [])]
+            if not accounts:
+                kind = "unknown"
+            elif all(a.startswith("DU") for a in accounts):
+                kind = "paper"
+            else:
+                kind = "live"
+            if not want_orders:
+                return Broker(account_kind=kind)
+            ib.reqAllOpenOrders()
+            working = tuple(_broker_order(t) for t in cast(list[object], ib.openTrades()))
+            # Finished orders the API sent this gateway session (the gateway restarts
+            # every trading day with the box). A completed order's fill is on the
+            # order itself (``filledQuantity``), not on its status.
+            done = tuple(
+                _broker_order(t, filled=_quantity(getattr(getattr(t, "order", None), "filledQuantity", 0)))
+                for t in cast(list[object], ib.reqCompletedOrders(True))
+            )
+            return Broker(account_kind=kind, open_orders=working, done=done)
+        except Exception as exc:  # noqa: BLE001 -- reported as a failed line, never raised
+            return Broker(error=f"{type(exc).__name__}: {str(exc)[:120]}")
+        finally:
+            ib.disconnect()
 
 
 # --- reading the session's documents -------------------------------------------
@@ -510,6 +514,9 @@ class OpenFacts:
     predictions: Doc | None = None
     predictions_at: dt.datetime | None = None
     unreadable: tuple[str, ...] = ()
+    #: The newest IBC log shows IB's "no longer supported" login dialog: IB
+    #: retired the installed gateway build (alpha-engine-config-I16299).
+    gateway_retired: bool = False
 
 
 _TRADES_LOST = "orders the book needs may not go out today"
@@ -586,17 +593,18 @@ def _book_check(f: OpenFacts) -> Check:
 
 
 def _gateway_check(f: OpenFacts) -> Check:
+    retired = f"{RETIRED_BUILD_ACTION}." if f.gateway_retired else None
     if f.gateway.active != "active":
         return _fail(
             f"IB Gateway service is {f.gateway.active}",
             "the session cannot quote or send orders",
-            "check ibgateway.service on the trading box.",
+            retired or "check ibgateway.service on the trading box.",
         )
     if f.broker.error is not None:
         return _fail(
             f"IB Gateway did not answer an API session ({_plain(f.broker.error)})",
             _TRADES_LOST,
-            "check the gateway login on the trading box.",
+            retired or "check the gateway login on the trading box.",
         )
     if f.broker.account_kind != "paper":
         return _fail(
@@ -874,6 +882,7 @@ def gather_open(
     run: Runner = _run,
     broker: Callable[..., Broker] = read_broker,
     boot_pull_log: Path = BOOT_PULL_LOG,
+    ibc_log_dir: Path | None = None,
 ) -> OpenFacts:
     today = now.astimezone(_NEW_YORK).date()
     day = previous_trading_day(today).isoformat()
@@ -891,12 +900,15 @@ def gather_open(
             unreadable.append(f"{key} ({reason[:80]})")
     boot_pull = unit_state(BOOT_PULL_UNIT, run)
     pulled_badly = boot_pull.active != "activating" and boot_pull.result != "success"
+    gateway = unit_state(GATEWAY_UNIT, run)
+    read = broker(env, client_id, want_orders=True)
+    gateway_down = gateway.active != "active" or read.error is not None
     return OpenFacts(
         today=today.isoformat(),
         day=day,
         session=unit_state(SESSION_UNIT, run),
-        gateway=unit_state(GATEWAY_UNIT, run),
-        broker=broker(env, client_id, want_orders=True),
+        gateway=gateway,
+        broker=read,
         book=docs["book"],
         watch=docs["watch"],
         run=docs["run"],
@@ -909,6 +921,7 @@ def gather_open(
         predictions=docs["predictions"],
         predictions_at=stamps["predictions"],
         unreadable=tuple(unreadable),
+        gateway_retired=gateway_down and retired_build_in_ibc_log(ibc_log_dir),
     )
 
 
@@ -958,6 +971,7 @@ def notify(
     send: Callable[..., bool] = send_trading_notice,
     sent_dir: Path = SENT_DIR,
     boot_pull_log: Path = BOOT_PULL_LOG,
+    ibc_log_dir: Path | None = None,
 ) -> Outcome:
     """Send today's ``kind`` notice once. Sends at most one message."""
     today = now.astimezone(_NEW_YORK).date()
@@ -968,7 +982,16 @@ def notify(
         return Outcome("already_sent", f"the {kind} notice for {today} was sent already")
     if kind == "open":
         text, auto_fix = render_open(
-            gather_open(store, env, now=now, client_id=client_id, run=run, broker=broker, boot_pull_log=boot_pull_log)
+            gather_open(
+                store,
+                env,
+                now=now,
+                client_id=client_id,
+                run=run,
+                broker=broker,
+                boot_pull_log=boot_pull_log,
+                ibc_log_dir=ibc_log_dir,
+            )
         )
     else:
         text, auto_fix = render_close(gather_close(store, env, now=now, client_id=client_id, run=run, broker=broker))

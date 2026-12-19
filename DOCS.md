@@ -182,29 +182,41 @@ sudo yum update -y && sudo yum install -y git xorg-x11-server-Xvfb
 
 IB Gateway requires a display (even on a headless server). Xvfb provides a virtual one.
 
-### Download IB Gateway
+### Install or upgrade IB Gateway
 
-Download the **standalone** Linux installer from the IBKR website — search for "IB Gateway standalone download". At time of writing, version 10.44 is tested and working.
+Use IBKR's **latest-standalone** Linux installer. The build live on the trader box is **10.54** (`jts4launch-1054.jar`), installed from this URL:
 
 ```bash
-chmod +x ibgateway-standalone-linux-x64.sh
-./ibgateway-standalone-linux-x64.sh -q -dir ~/ibgateway
+curl -fL https://download2.interactivebrokers.com/installers/ibgateway/latest-standalone/ibgateway-latest-standalone-linux-x64.sh \
+  -o ibgateway-latest-standalone-linux-x64.sh
+sha256sum ibgateway-latest-standalone-linux-x64.sh   # record it with the build you installed
+chmod +x ibgateway-latest-standalone-linux-x64.sh
+./ibgateway-latest-standalone-linux-x64.sh -q -dir ~/ibgateway
+ls ~/ibgateway/jars/jts4launch-*.jar                  # the installed build, e.g. jts4launch-1054.jar
 ```
 
-This installs into `~/ibgateway/` and places a bundled JRE under `~/.local/share/i4j_jres/`. **Always use this bundled JRE** — IB Gateway requires Azul Zulu 17 and will fail with system Java.
+The installer bundles its JRE at `~/ibgateway/jre`. **Always use this bundled JRE**; IB Gateway fails with system Java. The installer records a temporary JRE path in `.install4j` and then deletes that JRE, so IBC fails with "Can't find suitable Java installation". Point both files at the bundled JRE:
 
-Find the bundled JRE path:
 ```bash
-find ~/.local/share/i4j_jres -name java -type f
+for cfg in pref_jre.cfg inst_jre.cfg; do echo ~/ibgateway/jre > ~/ibgateway/.install4j/$cfg; done
 ```
 
-Create the version symlink directory IBC expects:
+Create the version directory IBC expects. Its name is IBC's `TWS_MAJOR_VRSN` (section 6), which stays at the number IBC was first configured with (1044 on the reference box); it does not follow the installed build:
+
 ```bash
 mkdir -p ~/ibgateway/1044
-ln -s ~/ibgateway/jars ~/ibgateway/1044/jars
-ln -s ~/ibgateway/.install4j ~/ibgateway/1044/.install4j
-ln -s ~/ibgateway/ibgateway.vmoptions ~/ibgateway/1044/ibgateway.vmoptions
+ln -sfn ~/ibgateway/jars ~/ibgateway/1044/jars
+ln -sfn ~/ibgateway/.install4j ~/ibgateway/1044/.install4j
+ln -sfn ~/ibgateway/ibgateway.vmoptions ~/ibgateway/1044/ibgateway.vmoptions
 ```
+
+**Upgrading.** IBKR retires old gateway builds. Weeks ahead, every API session gets IB warning 2172 ("... will be desupported on YYYYMMDD"); the executor alerts on it from 45 days out and asks for the upgrade from 14 days out (`executor/ibgateway_health.py`). After the date, the login dialog says "... is no longer supported", the API port never opens, and the gateway-wait failure points here. To upgrade by hand, outside any trading session (it stops the gateway):
+
+1. `sudo systemctl stop ibgateway.service`, after confirming no `alpha-engine-*` service is running.
+2. Move the live install aside, never delete it: `mv ~/ibgateway ~/ibgateway.<old build>-old`.
+3. Install the new build as above (download, record its sha256, install, rewrite the two JRE files, recreate the `1044` links). Do not edit `TWS_MAJOR_VRSN`.
+4. `sudo systemctl start ibgateway.service` and confirm the API port opens (the newest `~/ibc/logs/` file shows the login, not the "no longer supported" dialog).
+5. If it does not, stop the gateway, move the new install to `~/ibgateway.failed`, move the old one back and start it again.
 
 ---
 

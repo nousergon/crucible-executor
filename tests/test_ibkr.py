@@ -444,6 +444,59 @@ class TestGatewayReadinessWait:
 
         assert gateway.connect_calls == 0
 
+    def test_port_never_opens_on_a_retired_build_names_the_upgrade(self, tmp_path, monkeypatch):
+        """alpha-engine-config-I16299: IBC logged IB's "no longer supported" dialog,
+        so the failure names the upgrade script, not a generic look at the gateway."""
+        import executor.ibgateway_health as health
+        from executor.ibkr import GatewayNotReadyError
+
+        (tmp_path / "ibc.txt").write_text(
+            "The version of the application you are running, 1044.1g, is no longer supported."
+        )
+        monkeypatch.setattr(health, "IBC_LOG_DIR", tmp_path)
+        gateway = _ColdGateway([])
+        client, probe = _ready_client(gateway, port_open=[False])
+        clock = _Clock()
+
+        with pytest.raises(GatewayNotReadyError) as exc:
+            client._connect_when_ready(30, probe=probe, sleep=clock.sleep, monotonic=clock.monotonic)
+
+        assert health.HUMAN_ACTION_RETIRED_BUILD in str(exc.value)
+        assert "looked at on the box" not in str(exc.value)
+
+    def test_port_never_opens_without_a_readable_log_keeps_the_generic_action(self, tmp_path, monkeypatch):
+        import executor.ibgateway_health as health
+        from executor.ibkr import GatewayNotReadyError
+
+        monkeypatch.setattr(health, "IBC_LOG_DIR", tmp_path / "absent")
+        gateway = _ColdGateway([])
+        client, probe = _ready_client(gateway, port_open=[False])
+        clock = _Clock()
+
+        with pytest.raises(GatewayNotReadyError, match="looked at on the box"):
+            client._connect_when_ready(30, probe=probe, sleep=clock.sleep, monotonic=clock.monotonic)
+
+    def test_warning_2172_during_the_wait_is_reported_once_after_connect(self, monkeypatch):
+        import executor.ibgateway_health as health
+
+        seen = []
+        monkeypatch.setattr(health, "report_ib_warning", lambda code, message, **_k: seen.append((code, message)))
+        gateway = _ColdGateway(["ready"])
+        real_connect = gateway.connect
+
+        def connect(*a, **k):
+            for handler in gateway._handlers:
+                handler(-1, 2172, "will be desupported on 20261215", None)
+            return real_connect(*a, **k)
+
+        gateway.connect = connect
+        client, probe = _ready_client(gateway, port_open=[True])
+        clock = _Clock()
+
+        client._connect_when_ready(30, probe=probe, sleep=clock.sleep, monotonic=clock.monotonic)
+
+        assert seen == [(2172, "will be desupported on 20261215")]
+
     def test_a_defect_propagates_as_itself(self):
         gateway = _ColdGateway([])
         gateway.connect = MagicMock(side_effect=ValueError("bad clientId"))
