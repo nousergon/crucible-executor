@@ -17,7 +17,7 @@ User=ec2-user
 # /etc/crucible-trader/reconcile.env, which nothing wrote, so it failed on
 # every run. `trader_reconcile.sh` connects to the gateway READ-ONLY.
 WorkingDirectory=/home/ec2-user
-EnvironmentFile=/home/ec2-user/trader-settings/trader.env
+EnvironmentFile=/home/ec2-user/alpha-engine/infrastructure/trader-settings/trader.env
 ExecStartPre=/usr/bin/env bash /home/ec2-user/alpha-engine/infrastructure/trader-provision.sh
 ExecStart=/usr/bin/env bash /home/ec2-user/crucible-trader/scripts/trader_reconcile.sh
 TimeoutStartSec=30min
