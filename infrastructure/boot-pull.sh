@@ -484,7 +484,22 @@ done
 
 # Weekday/EOD SF only SSM-invokes executor + data on this box; dashboard and
 # backtester live on ae-dashboard / Saturday spots (see config#1767).
+SETTINGS_REPO="${AE_SETTINGS_REPO:-/home/ec2-user/system-ops}"
+# Cloned beside its place and moved in whole: a machine stopped halfway leaves nothing behind that looks cloned.
+if [ ! -d "$SETTINGS_REPO/.git" ]; then
+    rm -rf "$SETTINGS_REPO.partial"
+    if sudo -u ec2-user -H git clone --quiet https://github.com/nousergon/system-ops.git "$SETTINGS_REPO.partial" >> "$LOG" 2>&1 \
+            && mv -T "$SETTINGS_REPO.partial" "$SETTINGS_REPO"; then
+        log "OK   cloned $SETTINGS_REPO"
+    else
+        log "FAIL could not clone $SETTINGS_REPO"
+        PULL_FAILURES=$((PULL_FAILURES + 1))
+        FAILED_REPOS+=("$SETTINGS_REPO (clone)")
+    fi
+fi
+
 REPOS=(
+    "$SETTINGS_REPO"
     /home/ec2-user/alpha-engine-config
     /home/ec2-user/alpha-engine
     /home/ec2-user/alpha-engine-data
@@ -645,6 +660,16 @@ for repo in "${REPOS[@]}"; do
                 FAILED_REPOS+=("$repo (deploy-gate rollback)")
             fi
         fi
+    fi
+done
+
+# ── The v2 trader's settings must be there ─────────────────────────────────
+# Without them no v2 trader unit starts, so say it here and not at the open.
+for settings_file in trader.env aws.conf; do
+    if [ ! -s "$SETTINGS_REPO/crucible-trader/$settings_file" ]; then
+        log "FAIL $SETTINGS_REPO/crucible-trader/$settings_file is missing or empty"
+        PULL_FAILURES=$((PULL_FAILURES + 1))
+        FAILED_REPOS+=("trader settings ($settings_file)")
     fi
 done
 
