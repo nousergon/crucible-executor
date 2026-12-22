@@ -17,7 +17,7 @@ WorkingDirectory=/home/ec2-user
 # The trader's one env file (store URI, gateway address, its own IB client
 # id, the AWS profile for the trader identity). No leading '-': a missing
 # file fails the unit.
-EnvironmentFile=/home/ec2-user/alpha-engine-config/crucible-trader/trader.env
+EnvironmentFile=/home/ec2-user/trader-settings/trader.env
 ExecStartPre=/usr/bin/env bash /home/ec2-user/alpha-engine/infrastructure/trader-provision.sh
 # Reads the queued request and the live pin. Nothing queued, already pinned,
 # or stale: exits 0 with the reason. A fresh request: runs the trader's

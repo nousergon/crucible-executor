@@ -164,6 +164,27 @@ _boot_pull_erase_credential() {
     return 0
 }
 
+# link_trader_settings — points the one path every reader of the v2 trader's
+# settings uses at the folder that holds them. To move the settings, change
+# TRADER_SETTINGS. A folder without both files never takes the link's place.
+TRADER_SETTINGS="${AE_TRADER_SETTINGS:-/home/ec2-user/alpha-engine-config/crucible-trader}"
+TRADER_SETTINGS_LINK="${AE_TRADER_SETTINGS_LINK:-/home/ec2-user/trader-settings}"
+link_trader_settings() {
+    local file
+    for file in trader.env aws-config; do
+        if [ ! -s "$TRADER_SETTINGS/$file" ]; then
+            log "FAIL trader settings — $TRADER_SETTINGS/$file is missing or empty; $TRADER_SETTINGS_LINK left unchanged"
+            return 1
+        fi
+    done
+    if ! ln -sfn "$TRADER_SETTINGS" "$TRADER_SETTINGS_LINK" 2>> "$LOG" \
+            || [ "$(readlink "$TRADER_SETTINGS_LINK")" != "$TRADER_SETTINGS" ]; then
+        log "FAIL trader settings — could not point $TRADER_SETTINGS_LINK at $TRADER_SETTINGS"
+        return 1
+    fi
+    log "OK   trader settings — $TRADER_SETTINGS_LINK -> $TRADER_SETTINGS"
+}
+
 sync_repo_to_main() {
     local repo="$1"
     local rc=0
@@ -647,6 +668,12 @@ for repo in "${REPOS[@]}"; do
         fi
     fi
 done
+
+# Before the unit sync below, whose units read the link.
+if ! link_trader_settings; then
+    PULL_FAILURES=$((PULL_FAILURES + 1))
+    FAILED_REPOS+=("trader settings link")
+fi
 
 # ── Restore trades.db from S3 if missing or empty ──────────────────────────
 # The trading instance is stopped/started daily by EventBridge. If a new

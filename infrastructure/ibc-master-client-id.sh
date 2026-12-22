@@ -26,7 +26,7 @@
 # prints the file: it holds the IB login.
 set -euo pipefail
 
-TRADER_ENV="${CRUCIBLE_TRADER_ENV_FILE:-/home/ec2-user/alpha-engine-config/crucible-trader/trader.env}"
+TRADER_ENV="${CRUCIBLE_TRADER_ENV_FILE:-/home/ec2-user/trader-settings/trader.env}"
 IBC_INI="${IBC_INI:-/home/ec2-user/ibc/config.ini}"
 KEY="OverrideTwsMasterClientID"
 VAR="CRUCIBLE_TRADER_IB_MASTER_CLIENT_ID"

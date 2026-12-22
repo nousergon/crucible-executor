@@ -32,7 +32,7 @@ WARMUP_DEADLINE = ROOT / "infrastructure" / "trader-warmup-deadline"
 LAUNCHER = ROOT / "infrastructure" / "trader-session-start.sh"
 SHARED_STARTUP = {"alpha-engine-trader-session", "alpha-engine-trader-warmup"}
 
-ENV_FILE = "/home/ec2-user/alpha-engine-config/crucible-trader/trader.env"
+ENV_FILE = "/home/ec2-user/trader-settings/trader.env"
 PROVISION_ON_BOX = "/home/ec2-user/alpha-engine/infrastructure/trader-provision.sh"
 TRADER_CHECKOUT = "/home/ec2-user/crucible-trader"
 
