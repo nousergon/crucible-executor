@@ -1,5 +1,6 @@
 """Tests for executor.config_loader: the box settings, and risk.yaml resolution with no silent fallback."""
 
+import ast
 import os
 import re
 from pathlib import Path
@@ -85,10 +86,23 @@ def test_load_config_has_every_key_its_readers_require() -> None:
     readers = [
         path
         for path in (*ROOT.glob("executor/*.py"), *ROOT.glob("scripts/*.py"))
-        if re.search(r"config_loader import [^#]*\bload_config\b", path.read_text())
+        if any(
+            isinstance(node, ast.ImportFrom)
+            and (node.module or "").endswith("config_loader")
+            and any(name.name == "load_config" for name in node.names)
+            for node in ast.walk(ast.parse(path.read_text()))
+        )
     ]
     required = {
         key for path in readers for key in re.findall(r"""\b(?:config|cfg)\[["'](\w+)["']\]""", path.read_text())
     }
+    assert ROOT / "executor" / "eod_reconcile.py" in readers
     assert {"trades_bucket", "db_path", "ibkr_port"} <= required
     assert required <= config_loader.load_config().keys()
+
+
+def test_the_nav_fallback_is_set_where_the_reconcile_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a day the settled NAV can't be rebuilt, its error names one setting; a change there has to take effect."""
+    assert config_loader.resolve_nav_basis(config_loader.load_config()) == config_loader.NAV_BASIS_DEFAULT
+    monkeypatch.setitem(config_loader._BOX_SETTINGS, "nav_basis", "ib_netliq")
+    assert config_loader.resolve_nav_basis(config_loader.load_config()) == "ib_netliq"

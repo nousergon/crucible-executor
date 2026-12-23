@@ -2021,8 +2021,9 @@ def run(
             raise RuntimeError(
                 f"nav_basis=settled_close but the settled NAV for {run_date} "
                 f"cannot be rebuilt: {nav_basis_unavailable_reason}. NAV is "
-                "not published. Set nav_basis to ib_netliq in risk.yaml to "
-                "fall back to the broker figure for this session."
+                "not published. Set nav_basis to ib_netliq in "
+                "executor/config_loader.py to fall back to the broker figure "
+                "for this session."
             )
         if settled_fallback_tickers:
             raise RuntimeError(
@@ -2031,7 +2032,8 @@ def run(
                 f"{', '.join(sorted(settled_fallback_tickers))}. The headline "
                 "NAV would silently contain the broker's mark for them while "
                 "claiming a settled-close basis. NAV is not published — "
-                "backfill the close(s), or set nav_basis to ib_netliq."
+                "backfill the close(s), or set nav_basis to ib_netliq in "
+                "executor/config_loader.py."
             )
         nav = nav_settled_usd
     logger.info(

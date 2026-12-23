@@ -101,35 +101,6 @@ def get_config_path() -> str:
     )
 
 
-#: What the box's own jobs need to know about the box: the end-of-day snapshot,
-#: reconcile and reference rate, the log copy, and the operator tools. None of it
-#: is private or changes between environments, so it lives with the code that uses
-#: it and needs no other checkout. v1's trading limits are NOT here: only the v1
-#: planner and daemon read those, through :func:`get_config_path`.
-_BOX_SETTINGS: dict[str, str | int] = {
-    "signals_bucket": "alpha-engine-research",
-    "trades_bucket": "alpha-engine-research",
-    "db_path": "/home/ec2-user/alpha-engine/trades.db",
-    "ibkr_host": "127.0.0.1",
-    "ibkr_port": 4002,
-    "ibkr_client_id": 1,
-}
-
-
-def load_config() -> dict[str, Any]:  # pyright: ignore[reportExplicitAny] -- a mixed str/int mapping its readers index by key
-    """Return the box settings (a fresh dict; reads no file)."""
-    return dict(_BOX_SETTINGS)
-
-
-def get_flow_doctor_yaml_path() -> str:
-    """The tracked ``flow-doctor.yaml`` at the root of this repository.
-
-    Every entrypoint passes this to ``setup_logging`` at import time, so it never
-    raises.
-    """
-    return os.path.join(_REPO_ROOT, "flow-doctor.yaml")
-
-
 # ── NAV basis (alpha-engine-config-I9638) ─────────────────────────────────
 # Which number is the headline portfolio NAV.
 #
@@ -156,17 +127,47 @@ NAV_BASES = (NAV_BASIS_IB_NETLIQ, NAV_BASIS_SETTLED_CLOSE)
 NAV_BASIS_DEFAULT = NAV_BASIS_SETTLED_CLOSE
 
 
+#: What the box's own jobs need to know about the box: the end-of-day snapshot,
+#: reconcile and reference rate, the log copy, and the operator tools. None of it
+#: is private or changes between environments, so it lives with the code that uses
+#: it and needs no other checkout. v1's trading limits are NOT here: only the v1
+#: planner and daemon read those, through :func:`get_config_path`.
+_BOX_SETTINGS: dict[str, str | int] = {
+    "signals_bucket": "alpha-engine-research",
+    "trades_bucket": "alpha-engine-research",
+    "db_path": "/home/ec2-user/alpha-engine/trades.db",
+    "ibkr_host": "127.0.0.1",
+    "ibkr_port": 4002,
+    "ibkr_client_id": 1,
+    "nav_basis": NAV_BASIS_DEFAULT,
+}
+
+
+def load_config() -> dict[str, Any]:  # pyright: ignore[reportExplicitAny] -- a mixed str/int mapping its readers index by key
+    """Return the box settings (a fresh dict; reads no file)."""
+    return dict(_BOX_SETTINGS)
+
+
+def get_flow_doctor_yaml_path() -> str:
+    """The tracked ``flow-doctor.yaml`` at the root of this repository.
+
+    Every entrypoint passes this to ``setup_logging`` at import time, so it never
+    raises.
+    """
+    return os.path.join(_REPO_ROOT, "flow-doctor.yaml")
+
+
 def resolve_nav_basis(config: dict | None) -> str:
     """Validate and return the configured ``nav_basis``.
 
     An ABSENT key resolves to :data:`NAV_BASIS_DEFAULT` (``settled_close``
-    since 2026-10-22) — no deployed risk.yaml sets the key, so absence is a
-    known state rather than a misconfiguration.
+    since 2026-10-22). The live value is ``nav_basis`` in :data:`_BOX_SETTINGS`;
+    that is the one place to change it.
 
     Anything else that is not one of :data:`NAV_BASES` RAISES. A typo
     (``settled-close``, ``ib_netliquidation``) must never silently fall back to
     the default: it would publish a NAV on a basis the operator did not choose
-    while the config file says otherwise, which is precisely the untraceable
+    while the setting says otherwise, which is precisely the untraceable
     outcome this flag exists to remove.
     """
     if not config or "nav_basis" not in config:
@@ -175,7 +176,7 @@ def resolve_nav_basis(config: dict | None) -> str:
     if value in NAV_BASES:
         return value
     raise ValueError(
-        f"risk.yaml nav_basis={value!r} is not a recognised NAV basis. "
+        f"nav_basis={value!r} (executor/config_loader.py) is not a recognised NAV basis. "
         f"Valid values: {', '.join(NAV_BASES)}. Remove the key to take the "
         f"default ({NAV_BASIS_DEFAULT})."
     )
