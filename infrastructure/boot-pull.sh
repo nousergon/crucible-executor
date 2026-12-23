@@ -482,8 +482,7 @@ for GITCONFIG in /home/ec2-user/.gitconfig /root/.gitconfig; do
     log "OBSERVE a long-lived GitHub token literal is present in $GITCONFIG (line(s) ${_gc_lines}) — it outranks the credential helper for any URL it matches and survives the dotfile removal above. Tracked as alpha-engine-config-I9835; this probe is in observe mode and is NOT failing the run."
 done
 
-# Weekday/EOD SF only SSM-invokes executor + data on this box; dashboard and
-# backtester live on ae-dashboard / Saturday spots (see config#1767).
+# The v2 trader's settings (crucible-trader/trader.env and aws.conf) live in the private system-ops repository.
 SETTINGS_REPO="${AE_SETTINGS_REPO:-/home/ec2-user/system-ops}"
 # Cloned beside its place and moved in whole: a machine stopped halfway leaves nothing behind that looks cloned.
 if [ ! -d "$SETTINGS_REPO/.git" ]; then
@@ -498,6 +497,8 @@ if [ ! -d "$SETTINGS_REPO/.git" ]; then
     fi
 fi
 
+# Weekday/EOD SF only SSM-invokes executor + data on this box; dashboard and
+# backtester live on ae-dashboard / Saturday spots (see config#1767).
 REPOS=(
     "$SETTINGS_REPO"
     /home/ec2-user/alpha-engine-config
