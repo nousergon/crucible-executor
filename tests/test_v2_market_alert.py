@@ -163,9 +163,11 @@ class _Sent:
     def __init__(self, ok: bool = True) -> None:
         self.ok = ok
         self.calls: list[tuple[str, str]] = []
+        self.severities: list[str] = []
 
-    def __call__(self, text: str, *, auto_fix: str) -> bool:
+    def __call__(self, text: str, *, auto_fix: str, severity: str) -> bool:
         self.calls.append((text, auto_fix))
+        self.severities.append(severity)
         return self.ok
 
 
@@ -225,6 +227,7 @@ def test_an_all_clear_open_is_a_checklist_with_no_footer(tmp_path: Path) -> None
     assert outcome.outcome == "sent"
     ((text, auto_fix),) = sent.calls
     assert auto_fix == INFORMATIONAL
+    assert sent.severities == ["info"]
     assert text == OPEN_ALL_OK
     for footer in ("Impact:", "Auto-fix:", "You:", "❌"):
         assert footer not in text
@@ -236,6 +239,7 @@ def test_a_failure_at_the_open_is_a_cross_with_the_footer(tmp_path: Path) -> Non
     _, sent = _notify("open", store, tmp_path, now=OPEN_AT, session=RUNNING, error="ConnectionRefusedError: x")
     ((text, auto_fix),) = sent.calls
     assert auto_fix != INFORMATIONAL
+    assert sent.severities == ["info"]  # its row declares info only
     lines = _lines(text)
     assert lines[0] == "*Market OPEN — v2 trading day 2026-11-11 (Wed)*"
     assert "❌ IB Gateway did not answer an API session (ConnectionRefusedError: x)" in lines
