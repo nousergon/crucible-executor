@@ -1,5 +1,9 @@
 """
-Resolve and load risk.yaml from the private config repo or legacy local
+The box's own settings (:func:`load_config`), the tracked flow-doctor.yaml
+(:func:`get_flow_doctor_yaml_path`), and the search for v1's private risk.yaml
+(:func:`get_config_path`), which only the v1 planner and daemon still use.
+
+risk.yaml resolves from the private config repo or a legacy local
 fallback. The example template is NEVER a valid fallback — it ships
 placeholder bucket names (``"your-research-bucket-name"``) that would
 silently point downstream consumers at nonexistent S3 buckets. Hit
@@ -27,7 +31,7 @@ from the environment at import time (consistent with the sibling loaders) — se
 ``ALPHA_ENGINE_EXPERIMENT_ID`` before the process starts to select a slot.
 
 Path resolution is deliberately LAZY — consumers call ``get_config_path()``
-or ``load_config()`` at runtime, not at import time. An import-time
+at runtime, not at import time. An import-time
 ``CONFIG_PATH = get_config_path()`` would hard-fail any test, CI runner,
 or tooling that merely imports executor without needing to read config.
 The old module-level constant was only safe because the removed .example
@@ -37,8 +41,8 @@ import ``get_config_path`` and resolve inline.
 """
 
 import os
+from typing import Any
 
-import yaml
 from nousergon_lib.config import resolve_experiment_config
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -97,49 +101,33 @@ def get_config_path() -> str:
     )
 
 
-def load_config() -> dict:
-    """Load and return the risk.yaml config dict. Resolves the path lazily."""
-    with open(get_config_path()) as f:
-        return yaml.safe_load(f)
+#: What the box's own jobs need to know about the box: the end-of-day snapshot,
+#: reconcile and reference rate, the log copy, and the operator tools. None of it
+#: is private or changes between environments, so it lives with the code that uses
+#: it and needs no other checkout. v1's trading limits are NOT here: only the v1
+#: planner and daemon read those, through :func:`get_config_path`.
+_BOX_SETTINGS: dict[str, str | int] = {
+    "signals_bucket": "alpha-engine-research",
+    "trades_bucket": "alpha-engine-research",
+    "db_path": "/home/ec2-user/alpha-engine/trades.db",
+    "ibkr_host": "127.0.0.1",
+    "ibkr_port": 4002,
+    "ibkr_client_id": 1,
+}
+
+
+def load_config() -> dict[str, Any]:  # pyright: ignore[reportExplicitAny] -- a mixed str/int mapping its readers index by key
+    """Return the box settings (a fresh dict; reads no file)."""
+    return dict(_BOX_SETTINGS)
 
 
 def get_flow_doctor_yaml_path() -> str:
-    """Resolve the executor flow-doctor.yaml, experiment-package-first (config#1042).
+    """The tracked ``flow-doctor.yaml`` at the root of this repository.
 
-    Mirrors :func:`get_config_path` (risk.yaml) so the flow-doctor alerting /
-    log-suppression config loads from the experiment package
-    (``experiments/$ALPHA_ENGINE_EXPERIMENT_ID/executor/flow-doctor.yaml``)
-    ahead of the legacy top-level config-repo copy
-    (``alpha-engine-config/executor/flow-doctor.yaml``), with the in-repo
-    ``flow-doctor.yaml`` at the executor repo root as the final fallback.
-    This closes the last executor-loader gap in config#1042 ("Same for
-    flow-doctor.yaml resolution if applicable"): before this, all four
-    entrypoints (main/daemon/eod/snapshot) hard-coded the repo-root copy and
-    never consulted the experiment package.
-
-    Unlike :func:`get_config_path`, a missing config here must NOT raise: every
-    executor entrypoint calls ``setup_logging`` with this path at *import time*,
-    so a ``FileNotFoundError`` would block process startup. The repo-root copy
-    ships in-tree (always present in a normal checkout), so resolution normally
-    succeeds at the package or repo-root candidate; if nothing resolves (e.g. an
-    installed wheel that did not vendor the yaml), we degrade exactly as the
-    pre-config#1042 code did — hand ``setup_logging`` the repo-root path, which
-    it simply ignores unless ``FLOW_DOCTOR_ENABLED=1``.
+    Every entrypoint passes this to ``setup_logging`` at import time, so it never
+    raises.
     """
-    repo_root_copy = os.path.join(_REPO_ROOT, "flow-doctor.yaml")
-    try:
-        return str(
-            resolve_experiment_config(
-                "executor",
-                "flow-doctor.yaml",
-                repo_root=_REPO_ROOT,
-                repo_local_fallback=repo_root_copy,
-                resolve=True,
-                resolve_symlinks=True,
-            )
-        )
-    except FileNotFoundError:
-        return repo_root_copy
+    return os.path.join(_REPO_ROOT, "flow-doctor.yaml")
 
 
 # ── NAV basis (alpha-engine-config-I9638) ─────────────────────────────────

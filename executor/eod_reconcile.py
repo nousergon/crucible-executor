@@ -1495,12 +1495,6 @@ def run(
     from nousergon_lib.logging import get_flow_doctor
     fd = get_flow_doctor()
 
-    if not config.get("email_sender") or not config.get("email_recipients"):
-        logger.warning(
-            "Email not configured (email_sender/email_recipients missing from risk.yaml) "
-            "— EOD email will be skipped"
-        )
-
     conn = init_db(db_path)
 
     # Load EOD state from S3 snapshot keyed by run_date.
@@ -3592,11 +3586,8 @@ def run(
                 daily_return=daily_return,
                 spy_return=spy_return,
                 alpha=alpha,
-                sender=config["email_sender"],
-                recipients=config["email_recipients"],
                 account_snapshot=account,
                 data_warnings=data_warnings,
-                console_base_url=config.get("console_base_url"),
             )
         except Exception as e:
             _log_paged("EOD email failed: %s", e)

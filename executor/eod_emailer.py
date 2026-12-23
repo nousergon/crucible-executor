@@ -88,14 +88,14 @@ def _plain_pct(v: float | None) -> str:
     return f"{sign}{v:.2f}%"
 
 
-def eod_report_url(run_date: str, console_base_url: str | None = None) -> str:
+def eod_report_url(run_date: str) -> str:
     """Deep-link to the console EOD Report page for ``run_date``.
 
     Thin wrapper over the lifted :func:`krepis.console.console_url` chokepoint
     (config#1300) — the base-URL literal now lives once in krepis. The slug
     stays local (cross-repo contract with the dashboard ``url_path``).
     """
-    return console_url(EOD_REPORT_SLUG, date=run_date, base=console_base_url)
+    return console_url(EOD_REPORT_SLUG, date=run_date)
 
 
 def build_eod_email(
@@ -106,7 +106,6 @@ def build_eod_email(
     alpha: float | None,
     account_snapshot: dict | None = None,
     data_warnings: list[str] | None = None,
-    console_base_url: str | None = None,
 ) -> tuple[str, str, str]:
     """Build the slim EOD email: subject + (html_body, plain_body).
 
@@ -116,7 +115,7 @@ def build_eod_email(
     alpha_str = _plain_pct(alpha)
     nav_fmt = f"${nav:,.0f}"
     subject = f"Alpha Engine | {run_date} | NAV {nav_fmt} | α {alpha_str}"
-    url = eod_report_url(run_date, console_base_url)
+    url = eod_report_url(run_date)
 
     acct = account_snapshot or {}
     ib_cash = acct.get("total_cash")
@@ -198,27 +197,23 @@ def send_eod_email(
     daily_return: float | None,
     spy_return: float | None,
     alpha: float | None,
-    sender: str,
-    recipients: list[str],
     region: str = "us-east-1",
     account_snapshot: dict | None = None,
     data_warnings: list[str] | None = None,
-    console_base_url: str | None = None,
 ) -> None:
     subject, html_body, plain_body = build_eod_email(
         run_date, nav, daily_return, spy_return, alpha,
         account_snapshot=account_snapshot,
         data_warnings=data_warnings,
-        console_base_url=console_base_url,
     )
 
     # SMTP/SES dispatch via the alpha_engine_lib.email_sender chokepoint
     # (Gmail SMTP primary, SES fallback). The full report is archived as the
     # structured eod_report.json artifact (executor/eod_report.py), not as a
-    # rendered email HTML — the console page is the canonical render.
+    # rendered email HTML — the console page is the canonical render. Sender and
+    # recipients are its own EMAIL_SENDER / EMAIL_RECIPIENTS secrets.
     from nousergon_lib.email_sender import send_email as _send_email
     _send_email(
         subject, plain_body,
-        recipients=recipients, html=html_body,
-        sender=sender, region=region,
+        html=html_body, region=region,
     )
