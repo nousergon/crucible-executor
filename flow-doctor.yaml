@@ -9,7 +9,7 @@ notify:
     smtp_port: 587
     smtp_password: ${GMAIL_APP_PASSWORD}
   - type: github
-    repo: nousergon/alpha-engine-config
+    repo: nousergon/system-ops
     token: ${FLOW_DOCTOR_GITHUB_TOKEN}
     labels: [flow-doctor, area:executor]
     notify_on_category: [CODE, CONFIG]
