@@ -612,6 +612,20 @@ class Outcome:
     delivered: bool = True
 
 
+#: Alert-event severity per decision, within its registry row's [info, warning]
+#: (crucible_v2_session_watchdog): ``warning`` only where trading stays down
+#: until someone acts; a notice of something the watchdog already did is info.
+SEVERITY: dict[str, str] = {
+    "recovered": "info",
+    "hard_stop": "info",
+    "restart": "info",
+    "start": "info",
+    "retry_held": "info",
+    "hold": "warning",
+    "give_up": "warning",
+}
+
+
 def act(
     d: Decision,
     *,
@@ -629,7 +643,7 @@ def act(
         text, auto_fix = message(
             d, now=now, restarts=restarts_used(state), held_retries=held_retries_used(state), command=command
         )
-        delivered = send(text, auto_fix=auto_fix)
+        delivered = send(text, auto_fix=auto_fix, severity=SEVERITY[d.action])
         if delivered:
             # Clearing the down report is what makes this once: the next tick
             # sees nothing to announce, and a later death is announced afresh.
@@ -643,7 +657,7 @@ def act(
         text, auto_fix = message(
             d, now=now, restarts=restarts_used(state), held_retries=held_retries_used(state), command=command
         )
-        delivered = send(text, auto_fix=auto_fix)
+        delivered = send(text, auto_fix=auto_fix, severity=SEVERITY[d.action])
         if delivered:
             state.reported.append(d.report)
             save_state(state_path, state)
@@ -655,7 +669,9 @@ def act(
         text, auto_fix = message(
             d, now=now, restarts=restarts_used(state), held_retries=held_retries_used(state), command=command
         )
-        return Outcome(d, send(text, auto_fix=auto_fix))
+        # A refused stop leaves a session running past its hard stop: someone must act.
+        severity = "warning" if result.returncode != 0 else SEVERITY[d.action]
+        return Outcome(d, send(text, auto_fix=auto_fix, severity=severity))
     # restart / start / retry_held: the attempt counts against its cap whether or not it took.
     verb = "restart" if d.action == "restart" else "start"
     entry = {"at": now.astimezone(dt.UTC).isoformat(), "why": d.reason}
@@ -675,7 +691,9 @@ def act(
     text, auto_fix = message(
         d, now=now, restarts=restarts_used(state), held_retries=held_retries_used(state), command=command
     )
-    return Outcome(d, send(text, auto_fix=auto_fix))
+    # A start or restart systemd refused leaves trading down: someone must act.
+    severity = "warning" if result.returncode != 0 else SEVERITY[d.action]
+    return Outcome(d, send(text, auto_fix=auto_fix, severity=severity))
 
 
 def tick(

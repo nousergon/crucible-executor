@@ -388,10 +388,10 @@ def test_trading_notice_goes_to_trades_without_flow_doctor(monkeypatch):
     monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_TRADES", "5")
     with patch("executor.notifier.get_flow_doctor") as mock_fd, \
             patch("executor.notifier.send_message", return_value=True) as mock_send:
-        assert send_trading_notice("*Market open*", auto_fix=INFORMATIONAL) is True
+        assert send_trading_notice("*Market open*", auto_fix=INFORMATIONAL, severity="info") is True
     mock_fd.assert_not_called()
     mock_send.assert_called_once()
-    assert mock_send.call_args.kwargs == {"message_thread_id": 5, "auto_fix": INFORMATIONAL}
+    assert mock_send.call_args.kwargs == {"message_thread_id": 5, "auto_fix": INFORMATIONAL, "severity": "info"}
 
 
 def test_trading_notice_falls_back_to_ops_health_then_no_topic(monkeypatch):
@@ -400,7 +400,7 @@ def test_trading_notice_falls_back_to_ops_health_then_no_topic(monkeypatch):
     monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_TRADES", "5")
     monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_OPS_HEALTH", "3")
     with patch("executor.notifier.send_message", side_effect=[False, False, True]) as mock_send:
-        assert send_trading_notice("*Market close*", auto_fix="none.") is True
+        assert send_trading_notice("*Market close*", auto_fix="none.", severity="info") is True
     assert [c.kwargs["message_thread_id"] for c in mock_send.call_args_list] == [5, 3, None]
     with patch("executor.notifier.send_message", return_value=False):
-        assert send_trading_notice("*Market close*", auto_fix="none.") is False
+        assert send_trading_notice("*Market close*", auto_fix="none.", severity="info") is False

@@ -336,7 +336,7 @@ def send_daemon_status(message: str, *, essential: bool = False) -> bool:
     return send_message(message)
 
 
-def send_trading_notice(message: str, *, auto_fix: str) -> bool:
+def send_trading_notice(message: str, *, auto_fix: str, severity: str) -> bool:
     """Send a daily trading notice straight to the ``#trades`` topic, never via flow-doctor.
 
     For the v2 market-open and market-close notices (alpha-engine-config-I12024),
@@ -346,6 +346,11 @@ def send_trading_notice(message: str, *, auto_fix: str) -> bool:
     none), not flow-doctor's default one. Routes, in order: the ``#trades``
     topic, the ops-health topic, then the chat with no topic -- the same
     fallback :func:`_send_past_cap` uses for an essential message.
+
+    ``severity`` is the alert-event severity the sender's registry row declares
+    (``info`` or ``warning``), passed through to the intake event. Without it
+    krepis derives ``warning`` for every notice, so an all-clear market open
+    files as a warning its row does not allow.
     """
     primary = _topic_thread_id("info")
     routes: list[int | None] = [primary]
@@ -356,7 +361,7 @@ def send_trading_notice(message: str, *, auto_fix: str) -> bool:
         routes.append(None)
     label = message.split("\n", 1)[0].replace("*", "").strip()
     for i, thread in enumerate(routes):
-        if send_message(message, message_thread_id=thread, auto_fix=auto_fix):
+        if send_message(message, message_thread_id=thread, auto_fix=auto_fix, severity=severity):
             if i:
                 logger.warning("Trading notice re-routed from topic %s to %s: %s", primary, thread, label)
             return True
