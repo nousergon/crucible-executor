@@ -32,7 +32,7 @@ WARMUP_DEADLINE = ROOT / "infrastructure" / "trader-warmup-deadline"
 LAUNCHER = ROOT / "infrastructure" / "trader-session-start.sh"
 SHARED_STARTUP = {"alpha-engine-trader-session", "alpha-engine-trader-warmup"}
 
-ENV_FILE = "/home/ec2-user/alpha-engine-config/crucible-trader/trader.env"
+ENV_FILE = "/home/ec2-user/alpha-engine/infrastructure/trader-settings/trader.env"
 PROVISION_ON_BOX = "/home/ec2-user/alpha-engine/infrastructure/trader-provision.sh"
 TRADER_CHECKOUT = "/home/ec2-user/crucible-trader"
 
@@ -811,3 +811,10 @@ def test_the_log_copy_carries_no_private_literals(path: Path) -> None:
     assert "arn:aws:" not in text and "s3://" not in text
     assert "alpha-engine-research" not in text
     assert not re.search(r"\bi-[0-9a-f]{8,17}\b", text)
+
+
+def test_the_settings_link_ships_with_the_units_that_read_it() -> None:
+    """Made by a script instead, an older script could install these units without it."""
+    link = ROOT / "infrastructure" / "trader-settings"
+    assert link.is_symlink() and link.readlink().is_absolute()
+    assert ENV_FILE == f"/home/ec2-user/alpha-engine/{link.relative_to(ROOT)}/trader.env"
