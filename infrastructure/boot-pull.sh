@@ -482,12 +482,15 @@ for GITCONFIG in /home/ec2-user/.gitconfig /root/.gitconfig; do
     log "OBSERVE a long-lived GitHub token literal is present in $GITCONFIG (line(s) ${_gc_lines}) — it outranks the credential helper for any URL it matches and survives the dotfile removal above. Tracked as alpha-engine-config-I9835; this probe is in observe mode and is NOT failing the run."
 done
 
+SETTINGS_REPO=/home/ec2-user/system-ops
+
 # Weekday/EOD SF only SSM-invokes executor + data on this box; dashboard and
 # backtester live on ae-dashboard / Saturday spots (see config#1767).
 REPOS=(
     /home/ec2-user/alpha-engine-config
     /home/ec2-user/alpha-engine
     /home/ec2-user/alpha-engine-data
+    "$SETTINGS_REPO"
 )
 
 for repo in "${REPOS[@]}"; do
@@ -645,6 +648,29 @@ for repo in "${REPOS[@]}"; do
                 FAILED_REPOS+=("$repo (deploy-gate rollback)")
             fi
         fi
+    fi
+done
+
+# ── The v2 trader's settings must be there ─────────────────────────────────
+# crucible-trader/trader.env and aws.conf in the private system-ops repository. After the pulls above, with a time limit:
+# a slow first clone must not hold up the code the box trades with.
+# Cloned beside its place and moved in whole: a machine stopped halfway leaves nothing behind that looks cloned.
+if [ ! -d "$SETTINGS_REPO/.git" ]; then
+    rm -rf "$SETTINGS_REPO.partial"
+    if sudo -u ec2-user -H timeout 60 git clone --quiet https://github.com/nousergon/system-ops.git "$SETTINGS_REPO.partial" >> "$LOG" 2>&1 \
+            && mv -T "$SETTINGS_REPO.partial" "$SETTINGS_REPO" >> "$LOG" 2>&1; then
+        log "OK   cloned $SETTINGS_REPO"
+    else
+        log "FAIL could not clone $SETTINGS_REPO"
+        PULL_FAILURES=$((PULL_FAILURES + 1))
+        FAILED_REPOS+=("$SETTINGS_REPO (clone)")
+    fi
+fi
+for settings_file in trader.env aws.conf; do
+    if [ ! -s "$SETTINGS_REPO/crucible-trader/$settings_file" ]; then
+        log "FAIL $SETTINGS_REPO/crucible-trader/$settings_file is missing or empty"
+        PULL_FAILURES=$((PULL_FAILURES + 1))
+        FAILED_REPOS+=("trader settings ($settings_file)")
     fi
 done
 
