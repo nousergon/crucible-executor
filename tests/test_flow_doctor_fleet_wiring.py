@@ -19,12 +19,12 @@ def test_executor_flow_doctor_yaml_telegram_matches_fleet_canonical():
     assert telegram_blocks == expected
 
 
-def test_executor_flow_doctor_yaml_github_routes_to_config_backlog():
-    """config#1695 — CODE/CONFIG issues file to alpha-engine-config, not local repo."""
+def test_executor_flow_doctor_yaml_github_routes_to_the_open_backlog():
+    """CODE and CONFIG errors become issues in the tracker that still takes them, not in this repository."""
     yaml_path = Path(__file__).resolve().parents[1] / "flow-doctor.yaml"
     raw = yaml.safe_load(yaml_path.read_text())
     github = next(n for n in raw["notify"] if n.get("type") == "github")
-    assert github["repo"] == "nousergon/alpha-engine-config"
+    assert github["repo"] == "nousergon/system-ops"
     assert github.get("notify_on_category") == ["CODE", "CONFIG"]
     assert "area:executor" in github.get("labels", [])
     ops_health = next(
