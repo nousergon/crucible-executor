@@ -64,7 +64,7 @@ SESSION_WATCHDOG_AUTO_FIX = (
     "to 10 minutes before the close, at most twice a day (never one an operator stopped, never "
     "under the kill switch); each restart sends its own notice"
 )
-TRADER_ENV = Path("/home/ec2-user/alpha-engine-config/crucible-trader/trader.env")
+TRADER_ENV = Path("/home/ec2-user/alpha-engine/infrastructure/trader-settings/trader.env")
 RUNS_PREFIX = "runs/trader.session/"
 #: The session's order book, read for the broker cost each sale realizes against.
 ORDER_BOOK_PREFIX = "trader/order_books/"

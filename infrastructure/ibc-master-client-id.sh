@@ -13,7 +13,7 @@
 # script makes the gateway agree: it sets IBC's `OverrideTwsMasterClientID`
 # (IBC >= 3.x config.ini; IBC writes it into the gateway's API settings
 # shortly after startup) to the SAME value, read from the trader's env file.
-# One number, one place: alpha-engine-config crucible-trader/trader.env, which
+# One number, one place: trader.env, where infrastructure/trader-settings links, which
 # boot-pull.sh pulls before ibgateway.service starts.
 #
 # Run as the ExecStartPre of ibgateway.service, with systemd's `-` prefix: a
@@ -26,7 +26,7 @@
 # prints the file: it holds the IB login.
 set -euo pipefail
 
-TRADER_ENV="${CRUCIBLE_TRADER_ENV_FILE:-/home/ec2-user/alpha-engine-config/crucible-trader/trader.env}"
+TRADER_ENV="${CRUCIBLE_TRADER_ENV_FILE:-/home/ec2-user/alpha-engine/infrastructure/trader-settings/trader.env}"
 IBC_INI="${IBC_INI:-/home/ec2-user/ibc/config.ini}"
 KEY="OverrideTwsMasterClientID"
 VAR="CRUCIBLE_TRADER_IB_MASTER_CLIENT_ID"
