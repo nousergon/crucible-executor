@@ -314,7 +314,7 @@ def tick(
         key = order_key(entry)
         if key in alerted:
             continue
-        if send(release_message(entry, watch), auto_fix=INFORMATIONAL):
+        if send(release_message(entry, watch), auto_fix=INFORMATIONAL, severity="info"):
             alerted.add(key)
             save_alerted(state_path, alerted)
             sent += 1

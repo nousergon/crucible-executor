@@ -490,9 +490,11 @@ class _Sends:
     def __init__(self, ok: bool = True) -> None:
         self.ok = ok
         self.sent: list[tuple[str, str]] = []
+        self.severities: list[str] = []
 
-    def __call__(self, text: str, *, auto_fix: str) -> bool:
+    def __call__(self, text: str, *, auto_fix: str, severity: str) -> bool:
         self.sent.append((text, auto_fix))
+        self.severities.append(severity)
         return self.ok
 
 
@@ -513,6 +515,7 @@ def test_a_failed_session_is_started_once_and_says_so(tmp_path: Path) -> None:
     ((text, auto_fix),) = sends.sent
     assert "restarted the session at 12:00 ET" in auto_fix
     assert "adopts orders already at the broker" in auto_fix
+    assert sends.severities == ["info"]
     assert "Impact:" in text and "Auto-fix:" in text and "You:" in text
     state = json.loads((tmp_path / "2026-11-11.json").read_text())
     assert len(state["restarts"]) == 1
@@ -534,6 +537,7 @@ def test_the_cap_holds_across_ticks_and_the_give_up_is_sent_once(tmp_path: Path)
     assert len(sends.sent) == w.MAX_RESTARTS + 1
     text, auto_fix = sends.sent[-1]
     assert auto_fix == "none left — 2 restarts used"
+    assert sends.severities == ["info"] * w.MAX_RESTARTS + ["warning"]
     assert "aws ssm send-command" in text and w.SESSION_UNIT in text
 
 
@@ -542,6 +546,7 @@ def test_a_refused_start_still_counts_against_the_cap(tmp_path: Path) -> None:
     outcome = _tick(box, sends, tmp_path)
     assert "failed" in outcome.decision.reason
     assert len(json.loads((tmp_path / "2026-11-11.json").read_text())["restarts"]) == 1
+    assert sends.severities == ["warning"]  # trading stays down until someone acts
 
 
 def test_an_operator_stop_is_reported_once_and_never_restarted(tmp_path: Path) -> None:
@@ -552,6 +557,7 @@ def test_an_operator_stop_is_reported_once_and_never_restarted(tmp_path: Path) -
     assert box.actions == []
     ((text, _),) = sends.sent
     assert "not restarted" in text and "stopped on purpose" in text
+    assert sends.severities == ["warning"]
     assert "systemctl start --no-block" in text
 
 
@@ -653,6 +659,7 @@ def test_back_up_after_out_of_restarts_end_to_end(tmp_path: Path) -> None:
     assert outcome.decision.action == "recovered" and outcome.delivered
     text, auto_fix = sends.sent[-1]
     assert "running again" in text and auto_fix == "none needed"
+    assert sends.severities[-1] == "info"
     assert box.actions == [["sudo", "-n", w.SYSTEMCTL, "start", "--no-block", w.SESSION_UNIT]] * 2
     # Once: the next tick is silent.
     count = len(sends.sent)
@@ -682,3 +689,10 @@ def test_an_undelivered_back_up_notice_is_retried(tmp_path: Path) -> None:
     sends = _Sends()
     _tick(box, sends, tmp_path, now=_at(12, 5), objects=watch)
     assert len(sends.sent) == 1 and json.loads(state.read_text())["reported"] == []
+
+
+def test_every_decision_that_sends_has_a_severity_its_row_allows() -> None:
+    # crucible_v2_session_watchdog declares severities [info, warning].
+    sending = {"recovered", "hard_stop", "restart", "start", "retry_held", "hold", "give_up"}
+    assert set(w.SEVERITY) == sending
+    assert set(w.SEVERITY.values()) <= {"info", "warning"}
