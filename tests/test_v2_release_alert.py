@@ -118,9 +118,11 @@ class _Send:
     def __init__(self, *results: bool) -> None:
         self.results = list(results)
         self.texts: list[str] = []
+        self.severities: list[str] = []
 
-    def __call__(self, text: str, *, auto_fix: str) -> bool:
+    def __call__(self, text: str, *, auto_fix: str, severity: str) -> bool:
         self.texts.append(text)
+        self.severities.append(severity)
         return self.results.pop(0) if self.results else True
 
 
@@ -208,7 +210,9 @@ def test_a_new_release_sends_one_message(tmp_path: Path) -> None:
 def test_a_triggered_entry_is_already_released(tmp_path: Path) -> None:
     """``triggered`` is what the watch carries the moment the order goes out."""
     store = _store({WATCH_KEY: _watch(_entry("MU", status="triggered", released=_at(10, 11)))})
-    assert r.tick(store, now=_at(10, 15), send=_Send(), state_dir=tmp_path).sent == 1
+    send = _Send()
+    assert r.tick(store, now=_at(10, 15), send=send, state_dir=tmp_path).sent == 1
+    assert send.severities == ["info"]
 
 
 def test_the_second_tick_sends_nothing(tmp_path: Path) -> None:
