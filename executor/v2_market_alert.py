@@ -995,7 +995,9 @@ def notify(
         )
     else:
         text, auto_fix = render_close(gather_close(store, env, now=now, client_id=client_id, run=run, broker=broker))
-    if not send(text, auto_fix=auto_fix):
+    # Its registry row (crucible_v2_market_open_close) declares info only: a
+    # failed check rides this same once-a-day notice, not a separate alert.
+    if not send(text, auto_fix=auto_fix, severity="info"):
         return Outcome("failed", f"the {kind} notice for {today} was not delivered")
     sent_dir.mkdir(parents=True, exist_ok=True)
     marker.write_text(f"{now.astimezone(dt.UTC).isoformat()}\n")

@@ -19,8 +19,12 @@ def test_executor_flow_doctor_yaml_telegram_matches_fleet_canonical():
     assert telegram_blocks == expected
 
 
-def test_executor_flow_doctor_yaml_github_routes_to_the_open_backlog():
-    """CODE and CONFIG errors become issues in the tracker that still takes them, not in this repository."""
+def test_executor_flow_doctor_yaml_github_routes_to_system_ops_backlog():
+    """CODE/CONFIG issues file to the fleet backlog, not the local repo (config#1695).
+
+    The backlog moved to system-ops: alpha-engine-config is archived on 2027-01-01
+    and can no longer take issues.
+    """
     yaml_path = Path(__file__).resolve().parents[1] / "flow-doctor.yaml"
     raw = yaml.safe_load(yaml_path.read_text())
     github = next(n for n in raw["notify"] if n.get("type") == "github")
