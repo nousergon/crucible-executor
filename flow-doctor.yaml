@@ -40,15 +40,26 @@ notify:
   - type: s3
     bucket: alpha-engine-research
     subsystem: executor
-# DynamoDB, not ephemeral /tmp SQLite: this process runs across separate
-# EC2/spot invocations that don't share a filesystem, so a /tmp-backed store
-# silently resets every time — dedup_cooldown_minutes below can never
-# actually suppress a repeat alert if the dedup state doesn't survive the
-# process that wrote it. DynamoDB gives us a shared store across invocations.
+# One long-lived box runs every process that reads this file, and its disk
+# outlives them, so a local file keeps the dedup state from one run to the next.
 store:
-  type: dynamodb
-  table_name: flow-doctor-store
-  region: us-east-1
+  type: sqlite
+  path: /home/ec2-user/alpha-engine/flow_doctor.db
+# No LLM call in the executor.
+diagnosis:
+  enabled: false
+github:
+  token: ${GITHUB_TOKEN}
+  labels:
+    - flow-doctor
+    - auto-triage
+remediation:
+  enabled: true
+  dry_run: true
+  auto_remediate_min_confidence: 0.9
+  market_hours_lockout: true
+auto_fix:
+  enabled: false
 dedup_cooldown_minutes: 60
 dependencies:
   - predictor-inference
