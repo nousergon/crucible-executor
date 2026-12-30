@@ -1,11 +1,15 @@
-"""Tests for executor.config_loader — risk.yaml resolution with no silent fallback."""
+"""Tests for executor.config_loader: the box settings, and risk.yaml resolution with no silent fallback."""
 
+import ast
 import os
+import re
+from pathlib import Path
 
 import pytest
-import yaml
 
 from executor import config_loader
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_search_paths_experiment_package_first(monkeypatch):
@@ -64,72 +68,41 @@ def test_get_config_path_raises_when_none_exist(tmp_path, monkeypatch):
     assert ".example template is intentionally NOT searched" in msg
 
 
-def test_load_config_returns_parsed_yaml(tmp_path, monkeypatch):
-    cfg = tmp_path / "risk.yaml"
-    cfg.write_text(yaml.safe_dump({"signals_bucket": "real-bucket", "max_position_pct": 0.05}))
-    monkeypatch.setattr(config_loader, "_SEARCH_PATHS", [str(cfg)])
+def test_box_jobs_read_no_private_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A copy of the private checkout on the box must change nothing the box's jobs read."""
+    package = tmp_path / "alpha-engine-config" / "experiments" / "reference" / "executor"
+    package.mkdir(parents=True)
+    (package / "flow-doctor.yaml").write_text("flow_name: decoy\n")
+    (package / "risk.yaml").write_text("trades_bucket: decoy\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(config_loader, "_SEARCH_PATHS", config_loader._build_search_paths())
 
-    loaded = config_loader.load_config()
-    assert loaded["signals_bucket"] == "real-bucket"
-    assert loaded["max_position_pct"] == 0.05
-
-
-def test_load_config_raises_when_missing(tmp_path, monkeypatch):
-    monkeypatch.setattr(config_loader, "_SEARCH_PATHS", [str(tmp_path / "nope.yaml")])
-    with pytest.raises(FileNotFoundError):
-        config_loader.load_config()
+    assert "decoy" not in config_loader.load_config().values()
+    assert config_loader.get_flow_doctor_yaml_path() == str(ROOT / "flow-doctor.yaml")
 
 
-# ── flow-doctor.yaml resolution (config#1042) ───────────────────────────────
+def test_load_config_has_every_key_its_readers_require() -> None:
+    """Their own tests replace load_config, so a missing key would first show as a KeyError after a close."""
+    readers = [
+        path
+        for path in (*ROOT.glob("executor/*.py"), *ROOT.glob("scripts/*.py"))
+        if any(
+            isinstance(node, ast.ImportFrom)
+            and (node.module or "").endswith("config_loader")
+            and any(name.name == "load_config" for name in node.names)
+            for node in ast.walk(ast.parse(path.read_text()))
+        )
+    ]
+    required = {
+        key for path in readers for key in re.findall(r"""\b(?:config|cfg)\[["'](\w+)["']\]""", path.read_text())
+    }
+    assert ROOT / "executor" / "eod_reconcile.py" in readers
+    assert {"trades_bucket", "db_path", "ibkr_port"} <= required
+    assert required <= config_loader.load_config().keys()
 
 
-def test_flow_doctor_path_prefers_experiment_package(tmp_path, monkeypatch):
-    """flow-doctor.yaml resolves from the experiment package ahead of the
-    legacy top-level config-repo copy and the repo-root fallback (config#1042)."""
-    monkeypatch.setenv("ALPHA_ENGINE_EXPERIMENT_ID", "myexp")
-    # Lay out a fake config repo as a sibling of the executor repo root, with
-    # BOTH a package copy and a legacy top-level copy of flow-doctor.yaml.
-    repo_root = tmp_path / "crucible-executor"
-    (repo_root).mkdir()
-    (repo_root / "flow-doctor.yaml").write_text("flow_name: repo-root\n")  # repo-root fallback
-    cfg = tmp_path / "alpha-engine-config"
-    pkg = cfg / "experiments" / "myexp" / "executor"
-    pkg.mkdir(parents=True)
-    (pkg / "flow-doctor.yaml").write_text("flow_name: package\n")
-    legacy = cfg / "executor"
-    legacy.mkdir(parents=True)
-    (legacy / "flow-doctor.yaml").write_text("flow_name: legacy\n")
-    monkeypatch.setattr(config_loader, "_REPO_ROOT", str(repo_root))
-    # Keep HOME from resolving a real ~/alpha-engine-config during the test.
-    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
-
-    resolved = config_loader.get_flow_doctor_yaml_path()
-    assert resolved == os.path.realpath(str(pkg / "flow-doctor.yaml"))
-
-
-def test_flow_doctor_path_falls_back_to_repo_root(tmp_path, monkeypatch):
-    """With no config-repo copy present, flow-doctor.yaml resolves to the
-    in-repo repo-root copy (preserves pre-config#1042 behavior)."""
-    monkeypatch.delenv("ALPHA_ENGINE_EXPERIMENT_ID", raising=False)
-    repo_root = tmp_path / "crucible-executor"
-    repo_root.mkdir()
-    (repo_root / "flow-doctor.yaml").write_text("flow_name: repo-root\n")
-    monkeypatch.setattr(config_loader, "_REPO_ROOT", str(repo_root))
-    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
-
-    resolved = config_loader.get_flow_doctor_yaml_path()
-    assert resolved == os.path.realpath(str(repo_root / "flow-doctor.yaml"))
-
-
-def test_flow_doctor_path_never_raises_when_absent(tmp_path, monkeypatch):
-    """Even with no copy anywhere, resolution degrades to the repo-root path
-    string rather than raising — setup_logging runs at import time and must
-    never be blocked by a missing flow-doctor.yaml."""
-    monkeypatch.delenv("ALPHA_ENGINE_EXPERIMENT_ID", raising=False)
-    repo_root = tmp_path / "crucible-executor"
-    repo_root.mkdir()  # no flow-doctor.yaml written anywhere
-    monkeypatch.setattr(config_loader, "_REPO_ROOT", str(repo_root))
-    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
-
-    resolved = config_loader.get_flow_doctor_yaml_path()
-    assert resolved == os.path.join(str(repo_root), "flow-doctor.yaml")
+def test_the_nav_fallback_is_set_where_the_reconcile_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a day the settled NAV can't be rebuilt, its error names one setting; a change there has to take effect."""
+    assert config_loader.resolve_nav_basis(config_loader.load_config()) == config_loader.NAV_BASIS_DEFAULT
+    monkeypatch.setitem(config_loader._BOX_SETTINGS, "nav_basis", "ib_netliq")
+    assert config_loader.resolve_nav_basis(config_loader.load_config()) == "ib_netliq"

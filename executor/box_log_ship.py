@@ -21,8 +21,7 @@ GitHub tokens, AWS access key ids, credentials in URLs and ``password=``-style
 values. The units here are not meant to log any of these; this is a backstop.
 
 **Where it writes.** The bucket is ``ALPHA_ENGINE_BOX_LOG_BUCKET`` when set,
-otherwise the box's ``signals_bucket`` (``risk.yaml``, the config every other
-executor module reads); the prefix is ``ALPHA_ENGINE_BOX_LOG_PREFIX`` (default
+otherwise ``signals_bucket`` in :mod:`executor.config_loader`; the prefix is ``ALPHA_ENGINE_BOX_LOG_PREFIX`` (default
 :data:`DEFAULT_PREFIX`). It writes with the box's own instance role, read from
 the instance metadata service, never a profile: the trader's profile never
 reaches this process even if its environment names one.
@@ -49,6 +48,7 @@ from zoneinfo import ZoneInfo
 
 from krepis.trading_calendar import is_trading_day, next_trading_day
 
+from executor.config_loader import load_config
 from executor.trader_unit_failed import WARMUP_UNIT
 
 logger = logging.getLogger(__name__)
@@ -158,17 +158,11 @@ class Target:
     prefix: str
 
 
-def resolve_target(env: Mapping[str, str], load_config: Callable[[], Mapping[str, object]]) -> Target | None:
-    """Where the logs go (module docstring), or ``None`` when no bucket is known."""
+def resolve_target(env: Mapping[str, str]) -> Target:
+    """Where the logs go (module docstring)."""
     prefix = (env.get(PREFIX_ENV) or DEFAULT_PREFIX).strip("/")
-    bucket = env.get(BUCKET_ENV, "").strip()
-    if not bucket:
-        try:
-            bucket = str(load_config().get("signals_bucket") or "").strip()
-        except Exception as exc:  # noqa: BLE001 - a missing config is a warning, not a page
-            logger.warning("box log ship: risk.yaml unreadable (%s)", exc)
-            bucket = ""
-    return Target(bucket, prefix) if bucket else None
+    bucket = env.get(BUCKET_ENV, "").strip() or str(load_config()["signals_bucket"])
+    return Target(bucket, prefix)
 
 
 class _Frozen(Protocol):
@@ -202,12 +196,6 @@ def instance_role_client(region: str) -> PutClient:
         aws_session_token=frozen.token,
     )
     return cast(PutClient, client)
-
-
-def _default_config() -> Mapping[str, object]:
-    from executor import config_loader
-
-    return cast(Mapping[str, object], config_loader.load_config())  # pyright: ignore[reportUnknownMemberType]
 
 
 WARMUP_DUE = dt.time.fromisoformat(
@@ -301,7 +289,6 @@ def main(
     *,
     env: Mapping[str, str] | None = None,
     client_factory: Callable[[str], PutClient] = instance_role_client,
-    load_config: Callable[[], Mapping[str, object]] = _default_config,
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     run: Runner = _run,
     boot_pull_log: Path = BOOT_PULL_LOG,
@@ -312,10 +299,7 @@ def main(
         logger.warning("box log ship: takes no arguments; ignoring %r", args)
     environ = os.environ if env is None else env
     try:
-        target = resolve_target(environ, load_config)
-        if target is None:
-            logger.warning("box log ship: no bucket (%s unset and no signals_bucket); nothing copied", BUCKET_ENV)
-            return 0
+        target = resolve_target(environ)
         client = client_factory(environ.get("AWS_REGION", "us-east-1"))
         written, warnings = ship(client=client, target=target, now=clock(), run=run, boot_pull_log=boot_pull_log)
     except Exception as exc:  # noqa: BLE001 - never page over a log copy

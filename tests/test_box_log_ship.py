@@ -119,21 +119,11 @@ def test_the_day_is_new_yorks_not_utcs() -> None:
     assert m.day_start(summer) == ("2026-07-01", "2026-07-01 04:00:00 UTC")
 
 
-def test_resolve_target_prefers_the_env_then_the_config() -> None:
-    def config() -> Mapping[str, object]:
-        return {"signals_bucket": "cfg-bucket"}
-
-    assert m.resolve_target({}, config) == m.Target("cfg-bucket", m.DEFAULT_PREFIX)
+def test_resolve_target_prefers_the_env_then_the_box_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(m, "load_config", lambda: {"signals_bucket": "box-bucket"})
+    assert m.resolve_target({}) == m.Target("box-bucket", m.DEFAULT_PREFIX)
     env = {m.BUCKET_ENV: "env-bucket", m.PREFIX_ENV: "/custom/prefix/"}
-    assert m.resolve_target(env, config) == m.Target("env-bucket", "custom/prefix")
-
-
-def test_resolve_target_without_a_bucket_is_none() -> None:
-    def broken() -> Mapping[str, object]:
-        raise FileNotFoundError("risk.yaml")
-
-    assert m.resolve_target({}, broken) is None
-    assert m.resolve_target({}, dict) is None
+    assert m.resolve_target(env) == m.Target("env-bucket", "custom/prefix")
 
 
 # --- ship -------------------------------------------------------------------------
@@ -233,7 +223,6 @@ def _main(**kwargs: object) -> int:
         "argv": [],
         "env": {m.BUCKET_ENV: "bkt"},
         "client_factory": lambda region: _Client(),
-        "load_config": dict,
         "clock": lambda: EVENING,
         "run": _Journal(LOGS),
         "boot_pull_log": Path("/nonexistent/boot-pull.log"),
@@ -254,11 +243,6 @@ def test_main_exits_zero_when_credentials_are_missing(caplog: pytest.LogCaptureF
 
     assert _main(client_factory=no_role) == 0
     assert "not copied" in caplog.text
-
-
-def test_main_exits_zero_without_a_bucket(caplog: pytest.LogCaptureFixture) -> None:
-    assert _main(env={}) == 0
-    assert "no bucket" in caplog.text
 
 
 def test_main_exits_zero_on_a_failed_upload(caplog: pytest.LogCaptureFixture) -> None:
